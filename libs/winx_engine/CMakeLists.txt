@@ -1,4 +1,5 @@
 add_library(winx_engine STATIC
+    src/ipa.cpp
     src/pipeline.cpp
     src/sign_in.cpp)
 add_library(winx::engine ALIAS winx_engine)

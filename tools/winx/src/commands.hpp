@@ -74,6 +74,14 @@ struct BuildOptions {
     std::string connection = "auto";  // auto, usb or wifi
     std::string swift_path;
     bool release = false;
+    // winx export
+    std::string export_method = "ad-hoc";  // development, ad-hoc or app-store
+    std::string output;                    // the .ipa to write; a default when empty
+    bool debug_configuration = false;      // export builds release unless this is set
+};
+
+struct IpaOptions {
+    std::string path;
 };
 
 struct NewOptions {
@@ -97,6 +105,8 @@ struct SdkOptions {
 // Each returns the process exit code.
 int run_build(const BuildOptions& options);
 int run_dev(const BuildOptions& options);
+int run_export(const BuildOptions& options);
+int run_ipa_info(const IpaOptions& options);
 int run_new(const NewOptions& options);
 int run_sdk(const SdkOptions& options);
 int run_extension_add(const ExtensionOptions& options);

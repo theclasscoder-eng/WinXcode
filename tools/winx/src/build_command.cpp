@@ -33,7 +33,8 @@ const char* severity_name(build::Diagnostic::Severity severity) {
     return "";
 }
 
-int run_pipeline_command(const BuildOptions& options, bool sign, bool install) {
+int run_pipeline_command(const BuildOptions& options, bool sign, bool install,
+                         bool export_ipa = false) {
     engine::PipelineOptions pipeline;
     pipeline.project_dir = std::filesystem::absolute(to_wide(options.project_dir));
     pipeline.udid = options.udid;
@@ -42,6 +43,19 @@ int run_pipeline_command(const BuildOptions& options, bool sign, bool install) {
     pipeline.release = options.release;
     pipeline.sign = sign;
     pipeline.install = install;
+    if (export_ipa) {
+        const auto method = engine::parse_export_method(options.export_method);
+        if (!method) {
+            std::cerr << "error: --method must be development, ad-hoc or app-store\n";
+            return 1;
+        }
+        engine::ExportOptions exporting;
+        exporting.method = *method;
+        if (!options.output.empty()) exporting.output = std::filesystem::absolute(to_wide(options.output));
+        pipeline.export_ipa = std::move(exporting);
+        pipeline.release = !options.debug_configuration;
+        pipeline.install = false;
+    }
     if (!options.swift_path.empty()) pipeline.swift = to_wide(options.swift_path);
     pipeline.stop = g_stop.get_token();
     SetConsoleCtrlHandler(on_control, TRUE);
@@ -87,6 +101,17 @@ int run_pipeline_command(const BuildOptions& options, bool sign, bool install) {
         std::cerr << "error: " << result.error << '\n';
         return result.cancelled ? 130 : 1;
     }
+    if (export_ipa) {
+        std::cout << "Exported " << result.bundle_id << " to " << to_utf8(result.ipa.wstring()) << '\n';
+        if (pipeline.export_ipa->method == engine::ExportMethod::AppStore) {
+            std::cout << "Upload it to App Store Connect with Apple's Transporter app, or "
+                         "`xcrun altool`/the App Store Connect API from a Mac.\n";
+        } else if (pipeline.export_ipa->method == engine::ExportMethod::AdHoc) {
+            std::cout << "It installs only on devices registered in the profile; share it with "
+                         "`winx install <file>.ipa`.\n";
+        }
+        return 0;
+    }
     std::cout << (install ? "Installed " : sign ? "Signed " : "Built ") << result.bundle_id << " at "
               << to_utf8(result.bundle.wstring()) << '\n';
     if (install) std::cout << "Tap the app on the device to launch it.\n";
@@ -98,6 +123,40 @@ int run_pipeline_command(const BuildOptions& options, bool sign, bool install) {
 int run_build(const BuildOptions& options) { return run_pipeline_command(options, false, false); }
 
 int run_dev(const BuildOptions& options) { return run_pipeline_command(options, true, true); }
+
+int run_export(const BuildOptions& options) {
+    return run_pipeline_command(options, true, false, true);
+}
+
+int run_ipa_info(const IpaOptions& options) {
+    try {
+        const engine::IpaInfo info = engine::inspect_ipa(to_wide(options.path));
+        std::cout << std::format("{}  {}\n", info.bundle_id, info.app_directory);
+        std::cout << std::format("  version      {} ({})\n", info.version, info.build);
+        std::cout << std::format("  minimum iOS  {}\n", info.minimum_os);
+        std::cout << std::format("  size         {:.1f} MB, {} files\n",
+                                 static_cast<double>(info.size_bytes) / (1024.0 * 1024.0),
+                                 info.file_count);
+        std::cout << std::format("  profile      {} ({}, team {})\n", info.profile_name,
+                                 info.profile_kind, info.team_id);
+        if (info.profile_kind == "development" || info.profile_kind == "ad-hoc") {
+            std::cout << std::format("  devices      {}\n", info.provisioned_devices);
+        }
+        std::cout << std::format("  debuggable   {}\n", info.get_task_allow ? "yes" : "no");
+        for (const std::string& extension : info.extensions) {
+            std::cout << "  extension    " << extension << '\n';
+        }
+        if (info.problems.empty()) {
+            std::cout << "  signature    consistent\n";
+            return 0;
+        }
+        for (const std::string& problem : info.problems) std::cout << "  problem      " << problem << '\n';
+        return 1;
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
+}
 
 int run_new(const NewOptions& options) {
     try {

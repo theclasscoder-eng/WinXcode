@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -98,13 +99,16 @@ public:
         if (path == "/v1/certificates") {
             if (method == "GET") return list(certificates, "", std::nullopt);
             const std::string csr = attributes()["csrContent"];
+            const std::string type = attributes()["certificateType"];
+            const std::string display =
+                type == "DEVELOPMENT" ? "Apple Development: Test User" : "Apple Distribution: Test Org";
             const Bytes der = test::issue_certificate(
-                csr, ca_key, "CN=Apple Development: Test User, OU=" + kTeam + ", O=Test Org");
+                csr, ca_key, "CN=" + display + ", OU=" + kTeam + ", O=Test Org");
             return create(certificates, "certificates",
                           {{"certificateContent", base64_encode(der)},
-                           {"certificateType", "DEVELOPMENT"},
+                           {"certificateType", type},
                            {"serialNumber", auth::describe_certificate(der).serial_hex},
-                           {"name", "Apple Development: Test User"}});
+                           {"name", display}});
         }
         if (path == "/v1/profiles") {
             if (method == "GET") return list(profiles, "name", query_value(query, "filter[name]"));
@@ -155,10 +159,14 @@ private:
             find(bundle_ids, relationships["bundleId"]["data"]["id"])["attributes"]["identifier"];
 
         plist::Array device_udids;
-        for (const json& ref : relationships["devices"]["data"]) {
-            device_udids.emplace_back(
-                find(devices, ref["id"])["attributes"]["udid"].get<std::string>());
+        // App Store profiles come without a devices relationship.
+        if (relationships.contains("devices")) {
+            for (const json& ref : relationships["devices"]["data"]) {
+                device_udids.emplace_back(
+                    find(devices, ref["id"])["attributes"]["udid"].get<std::string>());
+            }
         }
+        const std::string profile_type = data["attributes"]["profileType"];
         plist::Array certificate_data;
         for (const json& ref : relationships["certificates"]["data"]) {
             const std::string content =
@@ -172,7 +180,11 @@ private:
                 .count() -
             978307200);
         const std::string name = data["attributes"]["name"];
-        const plist::Value payload = plist::Dict{
+        plist::Dict entitlements{{"application-identifier", kTeam + "." + bundle},
+                                 {"com.apple.developer.team-identifier", kTeam},
+                                 {"get-task-allow", profile_type == "IOS_APP_DEVELOPMENT"},
+                                 {"keychain-access-groups", plist::Array{kTeam + ".*"}}};
+        plist::Dict payload{
             {"Name", name},
             {"UUID", "11111111-2222-3333-4444-" + std::to_string(100000000000 + next_id)},
             {"TeamName", "Test Org"},
@@ -180,16 +192,12 @@ private:
             {"AppIDName", "WinXcode Test"},
             {"CreationDate", plist::Date{now}},
             {"ExpirationDate", plist::Date{now + 365.0 * 86400}},
-            {"ProvisionedDevices", std::move(device_udids)},
             {"DeveloperCertificates", std::move(certificate_data)},
-            {"Entitlements",
-             plist::Dict{{"application-identifier", kTeam + "." + bundle},
-                         {"com.apple.developer.team-identifier", kTeam},
-                         {"get-task-allow", true},
-                         {"keychain-access-groups", plist::Array{kTeam + ".*"}}}}};
+            {"Entitlements", std::move(entitlements)}};
+        if (!device_udids.empty()) payload.set("ProvisionedDevices", std::move(device_udids));
         const std::string xml = plist::to_xml(payload);
         return {{"name", name},
-                {"profileType", "IOS_APP_DEVELOPMENT"},
+                {"profileType", profile_type},
                 {"profileState", "ACTIVE"},
                 {"uuid", "uuid-" + std::to_string(next_id)},
                 {"profileContent", base64_encode(test::wrap_in_cms(crypto::as_bytes(xml)))}};
@@ -340,6 +348,7 @@ TEST_CASE("provisioning profiles are parsed out of their CMS envelope", "[auth][
 
     const auth::ProvisioningProfile profile = auth::ProvisioningProfile::parse(raw);
     CHECK(profile.name == "Dev Profile");
+    CHECK(profile.kind() == auth::ProfileKind::Development);
     CHECK(profile.team_id == kTeam);
     CHECK(profile.raw == raw);
     CHECK(profile.includes_device(kUdid));
@@ -372,6 +381,7 @@ TEST_CASE("an explicit profile only covers its own bundle ID", "[auth][profile]"
     const auth::ProvisioningProfile profile = auth::ProvisioningProfile::parse(
         test::wrap_in_cms(crypto::as_bytes(plist::to_xml(payload))));
     CHECK(profile.includes_device("anything"));
+    CHECK(profile.kind() == auth::ProfileKind::Enterprise);
     CHECK(profile.covers_bundle_id("com.example.app"));
     CHECK_FALSE(profile.covers_bundle_id("com.example.other"));
     CHECK_THROWS_AS(auth::make_entitlements(profile, "com.example.other"), auth::ProfileError);
@@ -524,6 +534,107 @@ TEST_CASE("the provisioner creates what is missing and reuses what exists", "[au
     }
 
     identities.remove(request.account);
+}
+
+TEST_CASE("profiles are told apart by their devices and get-task-allow", "[auth][profile]") {
+    const auto parse = [](plist::Dict payload) {
+        payload.set("TeamIdentifier", plist::Array{kTeam});
+        return auth::ProvisioningProfile::parse(
+            test::wrap_in_cms(crypto::as_bytes(plist::to_xml(payload))));
+    };
+    const auto entitlements = [](bool debuggable) {
+        return plist::Dict{{"application-identifier", kTeam + ".*"}, {"get-task-allow", debuggable}};
+    };
+    CHECK(parse({{"ProvisionedDevices", plist::Array{kUdid}}, {"Entitlements", entitlements(true)}})
+              .kind() == auth::ProfileKind::Development);
+    CHECK(parse({{"ProvisionedDevices", plist::Array{kUdid}}, {"Entitlements", entitlements(false)}})
+              .kind() == auth::ProfileKind::AdHoc);
+    CHECK(parse({{"Entitlements", entitlements(false)}}).kind() == auth::ProfileKind::AppStore);
+    CHECK(auth::to_string(auth::ProfileKind::AppStore) == "app-store");
+}
+
+TEST_CASE("distribution profiles use their own certificate and no single device", "[auth][provision]") {
+    const test::TempDir dir("winx_provision_dist");
+    auth::IdentityStore identities(dir.path());
+    const auto portal = std::make_shared<FakePortal>();
+    auth::DeveloperApi api(portal);
+    auth::Provisioner provisioner(api, identities);
+
+    auth::ProvisionRequest request;
+    request.bundle_id = "com.example.hello";
+    request.account = "acct-" + crypto::to_hex(crypto::random_bytes(4));
+    const std::string distribution_account = request.account + "-distribution";
+
+    const auto last_certificate_type = [&] {
+        return portal->certificates.back()["attributes"]["certificateType"].get<std::string>();
+    };
+
+    SECTION("ad hoc lists every enabled device") {
+        portal->devices.push_back({{"type", "devices"},
+                                   {"id", "DEV1"},
+                                   {"attributes",
+                                    {{"udid", kUdid}, {"platform", "IOS"}, {"status", "ENABLED"}}}});
+        portal->devices.push_back(
+            {{"type", "devices"},
+             {"id", "DEV2"},
+             {"attributes", {{"udid", "00008120-00AABBCCDDEEFF00"}, {"platform", "IOS"}, {"status", "ENABLED"}}}});
+        portal->devices.push_back({{"type", "devices"},
+                                   {"id", "DEV3"},
+                                   {"attributes",
+                                    {{"udid", "OFF"}, {"platform", "IOS"}, {"status", "DISABLED"}}}});
+        request.kind = auth::ProfileKind::AdHoc;
+        const auth::ProvisionResult result = provisioner.provision(request);
+        CHECK(portal->count("POST", "/v1/devices") == 0);
+        CHECK(last_certificate_type() == "IOS_DISTRIBUTION");
+        CHECK(result.identity.info().common_name.starts_with("Apple Distribution"));
+        CHECK(result.profile.kind() == auth::ProfileKind::AdHoc);
+        CHECK(result.profile.includes_device(kUdid));
+        CHECK(result.profile.includes_device("00008120-00AABBCCDDEEFF00"));
+        CHECK_FALSE(result.profile.includes_device("OFF"));
+        CHECK(result.entitlements.bool_at("get-task-allow") == false);
+        CHECK(result.profile.name == auth::Provisioner::profile_name_for("com.example.hello", auth::ProfileKind::AdHoc));
+
+        // Asking again reuses all of it; a newly enabled device replaces the profile.
+        provisioner.provision(request);
+        CHECK(portal->count("POST", "/v1/profiles") == 1);
+        portal->devices.push_back({{"type", "devices"},
+                                   {"id", "DEV4"},
+                                   {"attributes",
+                                    {{"udid", "00008130-0011223344556677"}, {"platform", "IOS"}, {"status", "ENABLED"}}}});
+        const auth::ProvisionResult again = provisioner.provision(request);
+        CHECK(portal->count("POST", "/v1/profiles") == 2);
+        CHECK(portal->count("POST", "/v1/certificates") == 1);
+        CHECK(again.profile.includes_device("00008130-0011223344556677"));
+    }
+    SECTION("ad hoc needs at least one device") {
+        request.kind = auth::ProfileKind::AdHoc;
+        CHECK_THROWS_WITH(provisioner.provision(request),
+                          Catch::Matchers::ContainsSubstring("no enabled iOS devices"));
+    }
+    SECTION("the App Store profile names no device") {
+        request.kind = auth::ProfileKind::AppStore;
+        const auth::ProvisionResult result = provisioner.provision(request);
+        CHECK(last_certificate_type() == "IOS_DISTRIBUTION");
+        CHECK(result.profile.kind() == auth::ProfileKind::AppStore);
+        CHECK(result.profile.provisioned_devices.empty());
+        CHECK(portal->count("POST", "/v1/devices") == 0);
+        CHECK(result.entitlements.bool_at("get-task-allow") == false);
+        CHECK(result.entitlements.string_at("application-identifier") == kTeam + ".com.example.hello");
+    }
+    SECTION("development and distribution keep separate identities") {
+        request.kind = auth::ProfileKind::AppStore;
+        const auth::ProvisionResult store = provisioner.provision(request);
+        request.kind = auth::ProfileKind::Development;
+        request.device_udid = kUdid;
+        const auth::ProvisionResult development = provisioner.provision(request);
+        CHECK(portal->count("POST", "/v1/certificates") == 2);
+        CHECK(store.identity.info().sha1_hex != development.identity.info().sha1_hex);
+        // Each profile name is its own, so neither replaced the other.
+        CHECK(portal->profiles.size() == 2);
+    }
+
+    identities.remove(request.account);
+    identities.remove(distribution_account);
 }
 
 TEST_CASE("sign-in state round-trips through the encrypted store", "[auth][store]") {

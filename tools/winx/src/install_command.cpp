@@ -8,6 +8,7 @@
 
 #include "winx/codesign.hpp"
 #include "winx/device_services.hpp"
+#include "winx/ipa.hpp"
 #include "winx/lockdown.hpp"
 #include "winx/text.hpp"
 
@@ -56,10 +57,51 @@ int with_device(const DeviceOptions& options, Action action) {
 
 }  // namespace
 
+namespace {
+
+int install_ipa_file(const DeviceOptions& options, const std::filesystem::path& ipa) {
+    try {
+        const engine::IpaInfo info = engine::inspect_ipa(ipa);
+        if (!info.problems.empty()) {
+            std::cerr << "error: the .ipa is not installable:\n";
+            for (const std::string& problem : info.problems) std::cerr << "  " << problem << '\n';
+            return 1;
+        }
+        if (info.profile_kind == "app-store") {
+            std::cerr << "error: this .ipa is signed for the App Store and cannot be installed on a "
+                         "device directly; upload it to App Store Connect and use TestFlight, or "
+                         "export it ad-hoc\n";
+            return 1;
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
+    return with_device(options, [&](device::DeviceConnection& connection) {
+        std::cout << "Installing on " << connection.device().udid << '\n';
+        std::string last_stage;
+        device::install_ipa(connection, ipa, [&](const std::string& stage, int percent) {
+            if (stage == "Uploading") {
+                std::cout << std::format("\rUploading {:3}%", percent) << std::flush;
+                if (percent == 100) std::cout << '\n';
+            } else if (stage != last_stage) {
+                std::cout << stage << (percent >= 0 ? std::format(" ({}%)", percent) : "") << '\n';
+            }
+            last_stage = stage;
+        });
+        std::cout << "Installed.\n";
+        warn_about_developer_mode(connection);
+        return 0;
+    });
+}
+
+}  // namespace
+
 int run_install(const DeviceOptions& options) {
     const std::filesystem::path bundle = to_wide(options.target);
+    if (std::filesystem::is_regular_file(bundle)) return install_ipa_file(options, bundle);
     if (!std::filesystem::is_directory(bundle)) {
-        std::cerr << "error: " << options.target << " is not an .app bundle directory\n";
+        std::cerr << "error: " << options.target << " is neither an .app bundle directory nor an .ipa\n";
         return 1;
     }
     // Catch an unsigned or stale bundle here rather than as a terse device error.

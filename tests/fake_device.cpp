@@ -6,6 +6,7 @@
 #include "winx/files.hpp"
 #include "winx/lockdown.hpp"
 #include "winx/text.hpp"
+#include "winx/zip.hpp"
 
 namespace winx::test {
 namespace {
@@ -401,6 +402,40 @@ void FakeDevice::serve_installation_proxy(net::Stream& stream) {
                                            {"ErrorDescription", "the fake device said no"}};
                 lock.unlock();
                 wire::write_message(stream, failure);
+                continue;
+            }
+            // An .ipa is a single staged file that installd unpacks itself.
+            if (const auto archive = files.find(path); archive != files.end() && path.ends_with(".ipa")) {
+                const crypto::Bytes bytes = archive->second;
+                staged_at_install = files;
+                lock.unlock();
+                std::string bundle_id = "?";
+                try {
+                    const auto scratch = std::filesystem::temp_directory_path() /
+                                         ("winx_fake_ipa_" + crypto::to_hex(crypto::random_bytes(4)) + ".zip");
+                    write_file(scratch, bytes);
+                    {
+                        build::ZipReader zip(scratch);
+                        for (const auto& entry : zip.entries()) {
+                            if (entry.name.starts_with("Payload/") && entry.name.ends_with(".app/Info.plist")) {
+                                bundle_id = plist::parse(zip.read(entry))
+                                                .string_at("CFBundleIdentifier")
+                                                .value_or("?");
+                                break;
+                            }
+                        }
+                    }
+                    std::filesystem::remove(scratch);
+                } catch (const std::exception&) {
+                    wire::write_message(stream, Dict{{"Error", "PackageInspectionFailed"}});
+                    continue;
+                }
+                {
+                    const std::lock_guard again(mutex);
+                    installed_bundle_ids.push_back(bundle_id);
+                }
+                wire::write_message(stream, Dict{{"Status", "InstallingApplication"}, {"PercentComplete", 50}});
+                wire::write_message(stream, Dict{{"Status", "Complete"}});
                 continue;
             }
             if (!directories.contains(path) || info == files.end()) {

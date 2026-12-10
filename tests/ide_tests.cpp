@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <chrono>
 #include <cstdlib>
@@ -202,6 +203,17 @@ TEST_CASE("the workspace builds in the background and reports back", "[ide]") {
         workspace.config().bundle_id = "org.sample.Renamed";
         CHECK(workspace.save_config().empty());
         CHECK(build::ProjectConfig::load(project).bundle_id == "org.sample.Renamed");
+    }
+    SECTION("a development export without a device explains itself instead of starting") {
+        if (workspace.devices().empty()) {
+            workspace.start_export(engine::ExportMethod::Development);
+            CHECK_FALSE(workspace.running());
+            CHECK(workspace.last_result() == "No device");
+            REQUIRE_FALSE(workspace.build_log().empty());
+            CHECK_THAT(workspace.build_log().back().text,
+                       Catch::Matchers::ContainsSubstring("attach it"));
+        }
+        CHECK(workspace.last_export().empty());
     }
     SECTION("an extension added from the workspace shows up in the project") {
         const auto outcome = workspace.add_extension("HelloWidget", build::ExtensionKind::Widget, {});

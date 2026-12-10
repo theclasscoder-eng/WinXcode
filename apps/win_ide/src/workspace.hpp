@@ -119,6 +119,12 @@ public:
 
     // ---- Run ----
     void start(RunMode mode);
+    // Builds in release, signs for distribution and writes an .ipa to
+    // <project>/.build/winx/export. Ad-hoc and App Store builds need an App
+    // Store Connect API key, not an Apple ID session.
+    void start_export(engine::ExportMethod method);
+    // The .ipa written by the last successful export; empty before one.
+    const std::filesystem::path& last_export() const noexcept { return last_export_; }
     void stop();
     bool running() const noexcept { return running_; }
     const std::string& stage() const noexcept { return stage_; }
@@ -159,6 +165,7 @@ public:
 
 private:
     struct Shared;  // state written by background threads
+    void launch(engine::PipelineOptions options);
     void ensure_listener();
     void query_wifi(const std::string& udid);
     void start_watcher();
@@ -174,6 +181,7 @@ private:
     std::string stage_;
     int progress_ = -1;
     std::string last_result_;
+    std::filesystem::path last_export_;
     bool last_succeeded_ = false;
 
     std::vector<ConsoleLine> build_log_;

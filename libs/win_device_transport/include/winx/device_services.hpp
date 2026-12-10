@@ -96,9 +96,13 @@ public:
 
     explicit InstallationProxy(std::unique_ptr<net::Stream> stream);
 
-    // `package_path` is a path on the device, as uploaded over AFC. The
-    // "Developer" package type lets installd take an unpacked .app directory.
-    void install(std::string_view package_path, const Progress& progress = {});
+    enum class Package {
+        UnpackedApp,  // a .app directory; installd needs the "Developer" package type
+        Archive,      // an .ipa file
+    };
+    // `package_path` is a path on the device, as uploaded over AFC.
+    void install(std::string_view package_path, const Progress& progress = {},
+                 Package package = Package::UnpackedApp);
     void uninstall(std::string_view bundle_id, const Progress& progress = {});
     std::vector<InstalledApp> list_user_apps();
 
@@ -117,6 +121,9 @@ using StageProgress = std::function<void(const std::string& stage, int percent)>
 
 // Uploads a signed .app bundle to the device's staging area and installs it.
 void install_app(DeviceConnection& device, const std::filesystem::path& bundle,
+                 const StageProgress& progress = {});
+// The same for an .ipa file, which installd unpacks itself.
+void install_ipa(DeviceConnection& device, const std::filesystem::path& ipa,
                  const StageProgress& progress = {});
 void uninstall_app(DeviceConnection& device, std::string_view bundle_id);
 std::vector<InstalledApp> list_apps(DeviceConnection& device);

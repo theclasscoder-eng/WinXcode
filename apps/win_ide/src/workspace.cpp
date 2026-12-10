@@ -400,6 +400,36 @@ void Workspace::start(RunMode mode) {
                                         : device::ConnectionPreference::Wifi;
     }
 
+    launch(std::move(options));
+}
+
+void Workspace::start_export(engine::ExportMethod method) {
+    if (running_ || !has_project()) return;
+    if (pipeline_thread_.joinable()) pipeline_thread_.join();
+    clear_build_log();
+
+    engine::PipelineOptions options;
+    options.project_dir = project_dir_;
+    options.release = true;
+    options.export_ipa = engine::ExportOptions{method, {}};
+    if (method == engine::ExportMethod::Development) {
+        if (selected_device_ < 0) {
+            append_log(ConsoleLine::Kind::Error,
+                       "A development .ipa is signed for one device: attach it, or export ad-hoc "
+                       "or for the App Store instead.");
+            last_result_ = "No device";
+            last_succeeded_ = false;
+            return;
+        }
+        const DeviceEntry& target = devices_[static_cast<std::size_t>(selected_device_)];
+        options.udid = target.udid;
+        options.connection = target.usb ? device::ConnectionPreference::Any
+                                        : device::ConnectionPreference::Wifi;
+    }
+    launch(std::move(options));
+}
+
+void Workspace::launch(engine::PipelineOptions options) {
     running_ = true;
     stage_ = "Starting";
     progress_ = -1;
@@ -491,7 +521,13 @@ bool Workspace::poll() {
         last_succeeded_ = result->success;
         if (!result->product.empty()) scheme_ = result->product;
         if (result->success) {
-            last_result_ = result->bundle.empty() ? "Succeeded" : "Succeeded: " + result->bundle_id;
+            if (!result->ipa.empty()) {
+                last_export_ = result->ipa;
+                last_result_ = "Exported " + to_utf8(result->ipa.filename().wstring());
+                append_log(ConsoleLine::Kind::Plain, "Wrote " + to_utf8(result->ipa.wstring()));
+            } else {
+                last_result_ = result->bundle.empty() ? "Succeeded" : "Succeeded: " + result->bundle_id;
+            }
             append_log(ConsoleLine::Kind::Success, last_result_);
         } else {
             last_result_ = result->cancelled ? "Stopped" : "Failed";

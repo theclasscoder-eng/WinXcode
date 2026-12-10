@@ -1,6 +1,7 @@
 #include "ide_app.hpp"
 
 #include <windows.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <chrono>
@@ -384,6 +385,30 @@ void IdeApp::draw_menu_bar() {
             workspace_.start(RunMode::Build);
         }
         if (ImGui::MenuItem("Stop", "Ctrl+.", false, workspace_.running())) workspace_.stop();
+        ImGui::Separator();
+        if (ImGui::BeginMenu("Export IPA", idle)) {
+            const auto item = [&](const char* label, const char* hint, engine::ExportMethod method) {
+                if (ImGui::MenuItem(label)) {
+                    save_all();
+                    workspace_.start_export(method);
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", hint);
+            };
+            item("Ad Hoc", "For devices registered in your developer account. Needs an App Store "
+                           "Connect API key.",
+                 engine::ExportMethod::AdHoc);
+            item("App Store", "For App Store Connect (TestFlight and review); upload it with "
+                              "Transporter. Needs an App Store Connect API key.",
+                 engine::ExportMethod::AppStore);
+            item("Development", "Signed for the selected device only, debuggable.",
+                 engine::ExportMethod::Development);
+            ImGui::EndMenu();
+        }
+        if (ImGui::MenuItem("Show Last Export in Explorer", nullptr, false,
+                            !workspace_.last_export().empty())) {
+            const std::wstring argument = L"/select,\"" + workspace_.last_export().wstring() + L"\"";
+            ShellExecuteW(nullptr, L"open", L"explorer.exe", argument.c_str(), nullptr, SW_SHOWNORMAL);
+        }
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Account")) {

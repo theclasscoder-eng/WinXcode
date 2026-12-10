@@ -91,8 +91,8 @@ int main(int argc, char** argv) {
         command->add_option("--host", device_options.host, "usbmux host")->group("Advanced");
         command->add_option("--port", device_options.port, "usbmux port")->group("Advanced");
     };
-    CLI::App* install = app.add_subcommand("install", "Install a signed .app bundle on a device");
-    install->add_option("bundle", device_options.target, "Path to the .app bundle")->required();
+    CLI::App* install = app.add_subcommand("install", "Install a signed .app bundle or .ipa on a device");
+    install->add_option("bundle", device_options.target, "Path to the .app bundle or an .ipa")->required();
     add_device_flags(install);
     CLI::App* uninstall = app.add_subcommand("uninstall", "Remove an app from a device");
     uninstall->add_option("bundle-id", device_options.target, "Bundle identifier")->required();
@@ -133,6 +133,25 @@ int main(int argc, char** argv) {
                     "How to reach the device when it is available both ways")
         ->check(CLI::IsMember({"auto", "usb", "wifi"}));
 
+    CLI::App* export_ipa = app.add_subcommand(
+        "export", "Build, sign for distribution and write an .ipa (needs an API key for ad-hoc and "
+                  "App Store)");
+    add_build_flags(export_ipa);
+    export_ipa->add_option("-m,--method", build_options.export_method,
+                           "development, ad-hoc or app-store")
+        ->check(CLI::IsMember({"development", "ad-hoc", "adhoc", "app-store", "appstore"}));
+    export_ipa->add_option("-o,--output", build_options.output, "The .ipa to write");
+    export_ipa->add_flag("--debug", build_options.debug_configuration,
+                         "Build the debug configuration (export builds release by default)");
+    export_ipa->add_option("-u,--udid", build_options.udid,
+                           "Device for --method development (default: the only attached device)");
+
+    winx::cli::IpaOptions ipa_options;
+    CLI::App* ipa = app.add_subcommand("ipa", "Inspect an .ipa");
+    ipa->require_subcommand(1);
+    CLI::App* ipa_info = ipa->add_subcommand("info", "Show what an .ipa contains and check its signature");
+    ipa_info->add_option("file", ipa_options.path, "The .ipa file")->required();
+
     winx::cli::NewOptions new_options;
     CLI::App* create = app.add_subcommand("new", "Create a new SwiftUI project");
     create->add_option("name", new_options.name, "Project and product name")->required();
@@ -167,6 +186,8 @@ int main(int argc, char** argv) {
     try {
         if (build->parsed()) return winx::cli::run_build(build_options);
         if (dev->parsed()) return winx::cli::run_dev(build_options);
+        if (export_ipa->parsed()) return winx::cli::run_export(build_options);
+        if (ipa_info->parsed()) return winx::cli::run_ipa_info(ipa_options);
         if (create->parsed()) return winx::cli::run_new(new_options);
         if (sdk_install->parsed()) {
             sdk_options.action = "install";

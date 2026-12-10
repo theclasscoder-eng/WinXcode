@@ -270,14 +270,15 @@ Profile DeveloperApi::create_profile(std::string_view name, std::string_view bun
     json devices = json::array();
     for (const std::string& id : device_ids) devices.push_back({{"type", "devices"}, {"id", id}});
 
-    const json body = {
-        {"data",
-         {{"type", "profiles"},
-          {"attributes", {{"name", name}, {"profileType", type}}},
-          {"relationships",
-           {{"bundleId", {{"data", {{"type", "bundleIds"}, {"id", bundle_id_resource}}}}},
-            {"certificates", {{"data", certificates}}},
-            {"devices", {{"data", devices}}}}}}}};
+    json relationships = {
+        {"bundleId", {{"data", {{"type", "bundleIds"}, {"id", bundle_id_resource}}}}},
+        {"certificates", {{"data", certificates}}}};
+    // App Store profiles are not tied to devices, and the API rejects the key.
+    if (!devices.empty()) relationships["devices"] = {{"data", devices}};
+    const json body = {{"data",
+                        {{"type", "profiles"},
+                         {"attributes", {{"name", name}, {"profileType", type}}},
+                         {"relationships", relationships}}}};
     return to_profile(request("POST", "/v1/profiles", {}, &body).at("data"));
 }
 

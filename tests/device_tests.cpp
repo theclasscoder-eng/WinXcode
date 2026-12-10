@@ -14,6 +14,7 @@
 #include "winx/device_services.hpp"
 #include "winx/files.hpp"
 #include "winx/identity.hpp"
+#include "winx/ipa.hpp"
 #include "winx/lockdown.hpp"
 #include "winx/plist.hpp"
 #include "winx/text.hpp"
@@ -187,6 +188,35 @@ TEST_CASE("an app is uploaded and installed over a paired TLS session", "[device
                     std::pair<std::string, int>{"Uploading", 100}) != stages.end());
     CHECK(stages.back() == std::pair<std::string, int>{"Complete", -1});
     CHECK(stages[stages.size() - 2] == std::pair<std::string, int>{"InstallingApplication", 80});
+}
+
+TEST_CASE("an .ipa is uploaded as one file and installed as an archive", "[device][ipa]") {
+    test::FakeDevice fake;
+    const test::TempDir dir("winx_install_ipa");
+    const std::filesystem::path bundle = make_bundle(dir.path(), crypto::random_bytes(5000));
+    const std::filesystem::path ipa = dir.path() / "Hello.ipa";
+    engine::write_ipa(bundle, ipa);
+
+    device::DeviceConnection connection = device::DeviceConnection::open(fake.endpoint());
+    std::vector<std::pair<std::string, int>> stages;
+    device::install_ipa(connection, ipa, [&](const std::string& stage, int percent) {
+        stages.emplace_back(stage, percent);
+    });
+
+    const std::lock_guard lock(fake.mutex);
+    REQUIRE(fake.install_commands.size() == 1);
+    const plist::Value& command = fake.install_commands[0];
+    CHECK(command.string_at("PackagePath") == "PublicStaging/Hello.ipa");
+    // An archive carries no "Developer" package type: installd unpacks it.
+    CHECK(command.find("ClientOptions")->find("PackageType") == nullptr);
+    CHECK(fake.staged_at_install.at("PublicStaging/Hello.ipa") == read_file(ipa).value());
+    CHECK(fake.installed_bundle_ids.back() == "com.example.hello");
+    CHECK(fake.files.empty());  // the staged copy is removed
+    REQUIRE_FALSE(stages.empty());
+    CHECK(stages.front() == std::pair<std::string, int>{"Uploading", 0});
+    CHECK(stages.back().first == "Complete");
+
+    CHECK_THROWS_AS(device::install_ipa(connection, dir.path() / "missing.ipa"), device::InstallError);
 }
 
 TEST_CASE("installation failures are explained and cleaned up", "[device]") {

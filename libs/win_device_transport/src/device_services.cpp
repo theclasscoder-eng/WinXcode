@@ -5,6 +5,7 @@
 #include <format>
 #include <fstream>
 
+#include "winx/files.hpp"
 #include "winx/text.hpp"
 
 namespace winx::device {
@@ -280,10 +281,13 @@ void InstallationProxy::run(const plist::Value& command, const Progress& progres
     }
 }
 
-void InstallationProxy::install(std::string_view package_path, const Progress& progress) {
+void InstallationProxy::install(std::string_view package_path, const Progress& progress,
+                                Package package) {
+    plist::Dict options;
+    if (package == Package::UnpackedApp) options.set("PackageType", "Developer");
     run(plist::Dict{{"Command", "Install"},
                     {"PackagePath", std::string(package_path)},
-                    {"ClientOptions", plist::Dict{{"PackageType", "Developer"}}}},
+                    {"ClientOptions", std::move(options)}},
         progress);
 }
 
@@ -348,6 +352,43 @@ void install_app(DeviceConnection& device, const fs::path& bundle, const StagePr
         throw;
     }
     // installd normally consumes the staged copy; clear anything it left.
+    try {
+        afc.remove_all(remote);
+    } catch (const std::exception&) {
+    }
+}
+
+void install_ipa(DeviceConnection& device, const fs::path& ipa, const StageProgress& progress) {
+    if (!fs::is_regular_file(ipa)) {
+        throw InstallError("no such file: " + to_utf8(ipa.wstring()), "NotAnArchive");
+    }
+    const auto data = read_file(ipa);
+    if (!data) throw InstallError("cannot read " + to_utf8(ipa.wstring()), "NotAnArchive");
+
+    const std::string staging = "PublicStaging";
+    const std::string remote = staging + "/" + to_utf8(ipa.filename().wstring());
+    AfcClient afc(device.start_service("com.apple.afc"));
+    afc.make_directory(staging);
+    afc.remove_all(remote);
+    if (progress) progress("Uploading", 0);
+    afc.write_file(remote, *data);
+    if (progress) progress("Uploading", 100);
+
+    InstallationProxy proxy(device.start_service("com.apple.mobile.installation_proxy"));
+    try {
+        proxy.install(
+            remote,
+            [&](const InstallProgress& update) {
+                if (progress) progress(update.status, update.percent);
+            },
+            InstallationProxy::Package::Archive);
+    } catch (...) {
+        try {
+            afc.remove_all(remote);
+        } catch (const std::exception&) {
+        }
+        throw;
+    }
     try {
         afc.remove_all(remote);
     } catch (const std::exception&) {

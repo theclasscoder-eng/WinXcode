@@ -113,6 +113,25 @@ ProvisioningProfile ProvisioningProfile::parse(crypto::ByteView raw) {
     return profile;
 }
 
+std::string_view to_string(ProfileKind kind) noexcept {
+    switch (kind) {
+        case ProfileKind::Development: return "development";
+        case ProfileKind::AdHoc: return "ad-hoc";
+        case ProfileKind::AppStore: return "app-store";
+        case ProfileKind::Enterprise: return "enterprise";
+    }
+    return "unknown";
+}
+
+ProfileKind ProvisioningProfile::kind() const {
+    if (provisions_all_devices) return ProfileKind::Enterprise;
+    if (provisioned_devices.empty()) return ProfileKind::AppStore;
+    const plist::Value* allow =
+        entitlements.is<plist::Dict>() ? entitlements.find("get-task-allow") : nullptr;
+    const bool debuggable = allow && allow->get_if<bool>() && *allow->get_if<bool>();
+    return debuggable ? ProfileKind::Development : ProfileKind::AdHoc;
+}
+
 bool ProvisioningProfile::includes_device(std::string_view udid) const {
     if (provisions_all_devices) return true;
     return std::any_of(provisioned_devices.begin(), provisioned_devices.end(),
