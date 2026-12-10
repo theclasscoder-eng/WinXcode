@@ -52,6 +52,24 @@ virtual machine or POSIX layer.
 
 ## Installation
 
+### Prebuilt (Windows x64)
+
+Each tagged release on the [releases page](https://github.com/theclasscoder-eng/WinXcode/releases)
+carries an installer, a portable zip and SHA-256 checksums. The binaries are **not code-signed**, so
+Windows SmartScreen may ask you to confirm the first run.
+
+| Route | Command |
+|---|---|
+| Installer | Run `WinXcode-<version>-setup.exe` (per user; tick "Add the winx command to PATH") |
+| Scoop | `scoop bucket add winxcode https://github.com/theclasscoder-eng/WinXcode` then `scoop install winxcode` (works once a release exists and `bucket/winxcode.json` carries its hash; see [packaging/README.md](packaging/README.md)) |
+| winget | `winget install WinXcode.WinXcode`, once the release's manifests have been submitted to winget-pkgs and accepted (see [packaging/README.md](packaging/README.md)) |
+| Portable | Unzip `WinXcode-<version>-win64.zip` anywhere and run `bin\winx.exe` |
+
+You still need Swift for Windows, an iOS SDK built from your own `Xcode.xip`, and Apple Mobile
+Device Service; see [Requirements](#requirements).
+
+### Build from source
+
 From a **Developer PowerShell for VS 2022** prompt:
 
 ```powershell
@@ -83,6 +101,9 @@ winx dev                                    # build, sign, install on the attach
 
 You can also open the folder in the IDE with `winxcode.exe Hello` and press **Run**.
 
+Over Wi-Fi, once the phone has been told to allow it (`winx device wifi on`, a one-time step over
+USB), the same commands work without the cable. Add `--connection wifi` to insist on it.
+
 ## Commands
 
 | Command | Purpose |
@@ -96,9 +117,89 @@ You can also open the folder in the IDE with `winxcode.exe Hello` and press **Ru
 | `winx sdk install <Xcode.xip>`, `winx sdk status` | Manage the iOS SDK bundle |
 | `winx new <Name>` | Create a SwiftUI project (SwiftPM package + `xtool.yml`) |
 | `winx build`, `winx dev` | Build only; or build, sign and install |
+| `winx debug [--relay-only] [--lldb <path>]` | Build, install, start the app held at its first instruction and attach `lldb.exe` (iOS 16 and earlier) |
+| `winx export [-m development\|ad-hoc\|app-store] [-o file.ipa]` | Build release, sign for distribution and write an `.ipa` |
+| `winx ipa info <file.ipa>` | What an `.ipa` contains, who it is signed for, and whether its signature is consistent |
+| `winx extension add <Name> [-k widget\|notification-service\|custom]` | Add an app extension target to the project |
 | `winx sign <App.app> [--verify] [--adhoc]` | Code-sign a bundle or Mach-O, or check a signature |
-| `winx install <App.app>`, `winx uninstall <bundle-id>` | Install or remove an app |
-| `winx device apps\|log\|devmode [--reveal]` | Installed apps, live device log, Developer Mode |
+| `winx install <App.app\|file.ipa>`, `winx uninstall <bundle-id>` | Install or remove an app (App Store `.ipa` files are refused: they cannot run on a device directly) |
+| `winx device apps\|log\|devmode [--reveal]\|wifi [on\|off]` | Installed apps, live device log, Developer Mode, Wi-Fi connections |
+| `winx --version` | The installed version |
+
+## IDE features
+
+`winxcode.exe` opens a Swift package and gives you:
+
+- **Run** (Ctrl+R) and **Build** (Ctrl+B) with an Issues list that jumps to the offending line.
+- **Code completion and diagnostics** from `sourcekit-lsp`, which ships with the Swift toolchain:
+  completions in the editor (they appear as you type, or on Ctrl+Space) and error/warning squiggles.
+  Completion for iOS-only APIs (UIKit, SwiftUI on iOS) needs sourcekit-lsp to be told about the iOS
+  SDK; **Inspector > Code completion > Configure for iOS** writes `.sourcekit-lsp/config.json` for
+  that (it never overwrites an existing file). The key names in that file were written from
+  sourcekit-lsp's documentation without a Swift toolchain at hand; if completion does not see iOS
+  APIs, check them against `sourcekit-lsp`'s configuration reference.
+- **Debugging** (Debug menu, F5 start/continue, F9 breakpoint, F10/F11 step): builds, installs and
+  launches the app under `lldb-dap`, stops at breakpoints and shows the call stack, variables and
+  the app's output in the console's Debug tab. See [Debugging](#debugging) for what it needs.
+- **App extensions**: Inspector > Extensions > Add Extension scaffolds a widget, notification
+  service or custom extension and wires it into `xtool.yml` and `Package.swift`.
+- **Export IPA** (Product menu): Ad Hoc, App Store or Development.
+- **Wi-Fi**: a toggle in the Inspector's Device section; devices reachable both ways are listed once.
+
+## App extensions and multi-target projects
+
+`winx extension add HelloWidget` adds a library target to `Package.swift`, an `extensions:` entry to
+`xtool.yml`, and starter sources and an `Info.plist` under `Sources/HelloWidget`. Each extension is
+built, given its own bundle ID (`<app id>.HelloWidget`), its own provisioning profile, and signed
+into `PlugIns/HelloWidget.appex` before the app itself. Extension kinds: `widget`,
+`notification-service`, or `custom` with an explicit `--point` (an `NSExtensionPointIdentifier`).
+Entitlements that need an App Group or similar must be set up in your developer account.
+
+## Exporting an `.ipa`
+
+```powershell
+winx export --method ad-hoc          # for devices registered in your developer account
+winx export --method app-store       # for App Store Connect / TestFlight
+winx export --method development     # signed for the attached device, debuggable
+winx ipa info .build\winx\export\Hello.ipa
+```
+
+Exports build the release configuration and sign with a distribution certificate and the matching
+profile (`get-task-allow` is forced off, whatever your entitlements file says). The finished archive is
+re-opened and its signature checked before the command reports success.
+
+> [!IMPORTANT]
+> Apple's Apple-ID developer service only issues **development** certificates. Ad-hoc and App Store
+> exports therefore need an **App Store Connect API key** (`winx auth login --mode key`) on a paid
+> developer account; with an Apple-ID sign-in the command stops and says so. WinXcode does not upload
+> to App Store Connect: use Apple's Transporter (or `altool` / the App Store Connect API) with the
+> `.ipa`. The `.ipa` writer has no Zip64 support, so archives are limited to 4 GB and 65,535 files.
+
+## Debugging
+
+`winx debug` (and Debug > Start Debugging in the IDE) builds and installs the app, starts it under the
+device's `debugserver` held at its first instruction, and hands the conversation to LLDB through a
+loopback relay: `lldb.exe` from the command line, or `lldb-dap.exe` from the IDE. Both come with the
+Swift toolchain for Windows.
+
+What it needs:
+
+- an app signed with **`get-task-allow`**: the development profile `winx dev` uses; exports for
+  distribution are not debuggable (the command checks and says so);
+- **Developer Mode** on, and a **developer disk image mounted** on the device (mount one with
+  Xcode-independent tools such as `ideviceimagemounter`);
+- a device running **iOS 16 or earlier**. iOS 17 and later start `debugserver` only through a
+  CoreDevice tunnel (RemoteXPC over a virtual network interface), which WinXcode does not implement
+  yet; on those devices the command stops with an explanation instead of failing obscurely.
+
+> [!NOTE]
+> The debugging path is covered by automated tests against scripted fakes (the GDB remote protocol
+> handshake, the relay, the Debug Adapter Protocol session) but has **not been run against a real
+> device, `lldb` or `lldb-dap`**. Details that only a device settles (whether `lldb-dap` needs extra
+> `platform` settings to find system libraries without an Xcode DeviceSupport folder, for instance)
+> may need adjusting. `winx debug --relay-only` starts the app and the relay and prints the lldb
+> commands, which helps when working out what a particular lldb build wants. Breakpoints are kept
+> by line number and do not move when you edit lines above them.
 
 ## Two ways to sign in
 
@@ -123,7 +224,10 @@ libs/win_device_transport/  usbmux, lockdown, TLS, pairing, device services
 libs/win_dev_auth/       API keys, Apple ID (GrandSlam/SRP), anisette, provisioning
 libs/win_codesign/       Mach-O and bundle code signing
 libs/win_build_driver/   Swift build orchestration
+libs/winx_lsp/           Language Server Protocol client for sourcekit-lsp
+libs/winx_debug/         Debug Adapter Protocol client and the debugging session
 libs/winx_engine/        end-to-end pipeline used by the CLI and IDE
+packaging/               Inno Setup script and winget manifest templates (Scoop: bucket/)
 tests/                   Catch2 tests with fake device and fake Swift toolchain
 ```
 
@@ -137,12 +241,15 @@ tests/                   Catch2 tests with fake device and fake Swift toolchain
 - [x] Code signing and verification for bundles and Mach-O binaries
 - [x] `winx dev` one-command build → sign → install loop
 - [x] ImGui IDE with Swift highlighting and Run
-- [ ] Prebuilt binaries and a Windows installer (winget / Scoop)
-- [ ] Wi-Fi device connections
-- [ ] LLDB debugging from the IDE
-- [ ] SourceKit-LSP code completion in the IDE
-- [ ] App extensions and multi-target projects
-- [ ] `.ipa` export for distribution
+- [x] Prebuilt binaries and a Windows installer (installer, zip, Scoop bucket and winget manifests; built by the release workflow)
+- [x] Wi-Fi device connections
+- [x] LLDB debugging from the IDE (iOS 16 and earlier; see [Debugging](#debugging))
+- [x] SourceKit-LSP code completion in the IDE
+- [x] App extensions and multi-target projects
+- [x] `.ipa` export for distribution
+- [ ] Debugging on iOS 17 and later (CoreDevice tunnel)
+- [ ] Mounting the developer disk image from WinXcode
+- [ ] Code-signed release binaries
 
 ## Contributing
 

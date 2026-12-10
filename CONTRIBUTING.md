@@ -54,9 +54,9 @@ ctest --test-dir build -C Debug --output-on-failure
 2. Keep each PR focused on one change. Small PRs get reviewed sooner.
 3. Follow the existing style:
    - C++20 that compiles cleanly at MSVC `/W4 /permissive-`
-   - Code goes in the library that owns it (`winx_core`, `win_device_transport`, `win_dev_auth`, `win_codesign`, `win_build_driver`, `winx_engine`)
+   - Code goes in the library that owns it (`winx_core`, `win_device_transport`, `win_dev_auth`, `win_codesign`, `win_build_driver`, `winx_lsp`, `winx_debug`, `winx_engine`)
    - Match the naming, comment density and idioms of the surrounding code
-4. Add or update tests in `tests/`. Use `fake_device` and `fake_swift` so tests do not need hardware.
+4. Add or update tests in `tests/`. Use `fake_device` and `fake_swift` so tests do not need hardware, and `fake_server` (a scripted language server and debug adapter driven over stdin/stdout) for code that talks to `sourcekit-lsp` or `lldb-dap`. Tests are tagged (`[lsp]`, `[debugger]`, `[ipa]`, ...), so `ctest` or `winx_tests "[debugger]"` can run one area.
 5. Make sure `ctest` passes locally.
 6. Update `README.md` when you change a command, flag or requirement.
 7. Open the PR, fill in what changed and why, and link the issue (`Closes #123`).
@@ -73,3 +73,15 @@ Be respectful, patient and constructive. Harassment and personal attacks are not
 ## License
 
 By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE).
+
+## Releases (maintainers)
+
+1. Bump `VERSION` in the top-level `CMakeLists.txt` and the version badge in the README.
+2. Tag the commit `v<version>` and push the tag. The **Release** workflow checks that the tag matches
+   the CMake version, builds with the static runtime, runs the tests, and publishes the zip, the
+   Inno Setup installer, `SHA256SUMS.txt` and a zip of rendered winget and Scoop manifests.
+3. Copy `scoop/winxcode.json` from that manifests zip over `bucket/winxcode.json` (the hash is
+   filled in), and submit the `winget/` files to [winget-pkgs](https://github.com/microsoft/winget-pkgs)
+   (for example with `wingetcreate submit`).
+
+See [packaging/README.md](packaging/README.md) for what each file does.
