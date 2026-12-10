@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <map>
+#include <thread>
 
 #include "winx/text.hpp"
 
@@ -192,6 +193,173 @@ Result run(const std::filesystem::path& executable, const std::vector<std::strin
     GetExitCodeProcess(info.hProcess, &exit_code);
     result.exit_code = static_cast<int>(exit_code);
     return result;
+}
+
+struct Child::Impl {
+    HANDLE process = nullptr;
+    HANDLE job = nullptr;
+    HANDLE input = nullptr;   // our write end of the child's stdin
+    HANDLE output = nullptr;  // our read end of the child's stdout
+    HANDLE errors = nullptr;  // our read end of the child's stderr
+    std::jthread stderr_thread;
+
+    ~Impl() {
+        // Dropping the job takes the whole process tree with it.
+        if (job) {
+            TerminateJobObject(job, 1);
+            CloseHandle(job);
+        } else if (process) {
+            TerminateProcess(process, 1);
+        }
+        // The reader ends when the child's side of the pipe closes; join it
+        // before its handle goes away.
+        stderr_thread = std::jthread();
+        if (input) CloseHandle(input);
+        if (output) CloseHandle(output);
+        if (errors) CloseHandle(errors);
+        if (process) CloseHandle(process);
+    }
+};
+
+Child::Child(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Child::~Child() = default;
+
+std::unique_ptr<Child> Child::start(const std::filesystem::path& executable,
+                                    const std::vector<std::string>& arguments,
+                                    const Spawn& spawn) {
+    std::string command = quote_argument(to_utf8(executable.wstring()));
+    for (const std::string& argument : arguments) command += " " + quote_argument(argument);
+    std::wstring command_line = to_wide(command);
+
+    SECURITY_ATTRIBUTES inheritable{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HandleCloser in_read, in_write, out_read, out_write, err_read, err_write;
+    if (!CreatePipe(&in_read.handle, &in_write.handle, &inheritable, 0) ||
+        !CreatePipe(&out_read.handle, &out_write.handle, &inheritable, 0) ||
+        !CreatePipe(&err_read.handle, &err_write.handle, &inheritable, 0)) {
+        throw ProcessError("cannot create a pipe: " + win32_error_message(GetLastError()));
+    }
+    // The child must not inherit our ends.
+    SetHandleInformation(in_write.handle, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(out_read.handle, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(err_read.handle, HANDLE_FLAG_INHERIT, 0);
+
+    auto impl = std::make_unique<Impl>();
+    impl->job = CreateJobObjectW(nullptr, nullptr);
+    if (impl->job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(impl->job, JobObjectExtendedLimitInformation, &limits,
+                                sizeof(limits));
+    }
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = in_read.handle;
+    startup.hStdOutput = out_write.handle;
+    startup.hStdError = err_write.handle;
+
+    std::wstring environment = environment_block(spawn.environment);
+    const std::wstring directory = spawn.working_directory.wstring();
+    PROCESS_INFORMATION info{};
+    if (!CreateProcessW(nullptr, command_line.data(), nullptr, nullptr, TRUE,
+                        CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+                        environment.data(), directory.empty() ? nullptr : directory.c_str(),
+                        &startup, &info)) {
+        throw ProcessError("cannot start " + to_utf8(executable.wstring()) + ": " +
+                           win32_error_message(GetLastError()));
+    }
+    impl->process = info.hProcess;
+    if (impl->job) AssignProcessToJobObject(impl->job, info.hProcess);
+    ResumeThread(info.hThread);
+    CloseHandle(info.hThread);
+
+    impl->input = std::exchange(in_write.handle, nullptr);
+    impl->output = std::exchange(out_read.handle, nullptr);
+    impl->errors = std::exchange(err_read.handle, nullptr);
+    // HandleCloser releases the child's ends when this function returns.
+
+    if (spawn.on_stderr) {
+        impl->stderr_thread = std::jthread([handle = impl->errors, sink = spawn.on_stderr] {
+            std::string pending;
+            char buffer[4096];
+            DWORD read = 0;
+            while (ReadFile(handle, buffer, sizeof(buffer), &read, nullptr) && read > 0) {
+                pending.append(buffer, read);
+                std::size_t start = 0;
+                for (auto end = pending.find('\n'); end != std::string::npos;
+                     end = pending.find('\n', start)) {
+                    std::string_view line(pending.data() + start, end - start);
+                    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+                    sink(line);
+                    start = end + 1;
+                }
+                pending.erase(0, start);
+            }
+            if (!pending.empty()) sink(pending);
+        });
+    }
+    return std::unique_ptr<Child>(new Child(std::move(impl)));
+}
+
+void Child::send_all(std::span<const std::uint8_t> data) {
+    if (!impl_->input) throw ProcessError("the child's input is closed");
+    while (!data.empty()) {
+        DWORD written = 0;
+        if (!WriteFile(impl_->input, data.data(), static_cast<DWORD>(data.size()), &written,
+                       nullptr)) {
+            throw ProcessError("cannot write to the child: " + win32_error_message(GetLastError()));
+        }
+        data = data.subspan(written);
+    }
+}
+
+std::size_t Child::recv_some(std::span<std::uint8_t> out) {
+    DWORD read = 0;
+    if (!ReadFile(impl_->output, out.data(), static_cast<DWORD>(out.size()), &read, nullptr)) {
+        return 0;  // broken pipe: the child closed its stdout
+    }
+    return read;
+}
+
+bool Child::wait_readable(std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+        DWORD available = 0;
+        // A closed pipe counts as readable: the next read reports end of stream.
+        if (!PeekNamedPipe(impl_->output, nullptr, 0, nullptr, &available, nullptr)) return true;
+        if (available > 0) return true;
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+
+void Child::close_input() {
+    if (impl_->input) {
+        CloseHandle(impl_->input);
+        impl_->input = nullptr;
+    }
+}
+
+bool Child::running() const { return WaitForSingleObject(impl_->process, 0) == WAIT_TIMEOUT; }
+
+bool Child::wait_for_exit(std::chrono::milliseconds timeout) {
+    return WaitForSingleObject(impl_->process, static_cast<DWORD>(timeout.count())) ==
+           WAIT_OBJECT_0;
+}
+
+void Child::terminate() {
+    if (impl_->job) {
+        TerminateJobObject(impl_->job, 1);
+    } else {
+        TerminateProcess(impl_->process, 1);
+    }
+}
+
+std::optional<int> Child::exit_code() const {
+    DWORD code = 0;
+    if (running() || !GetExitCodeProcess(impl_->process, &code)) return std::nullopt;
+    return static_cast<int>(code);
 }
 
 }  // namespace winx::process

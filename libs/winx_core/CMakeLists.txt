@@ -3,6 +3,7 @@ add_library(winx_core STATIC
     src/crypto.cpp
     src/der.cpp
     src/files.cpp
+    src/framing.cpp
     src/http.cpp
     src/plist.cpp
     src/plist_binary.cpp

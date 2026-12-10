@@ -1,5 +1,7 @@
 # Stands in for swift.exe in the build-driver tests.
 add_executable(fake_swift fake_swift.cpp)
+# Stands in for tools driven over stdin/stdout (language servers, debug adapters).
+add_executable(fake_server fake_server.cpp)
 
 add_executable(winx_tests
     apple_id_tests.cpp
@@ -10,6 +12,7 @@ add_executable(winx_tests
     device_tests.cpp
     fake_device.cpp
     ide_tests.cpp
+    infra_tests.cpp
     pair_record_tests.cpp
     plist_tests.cpp
     support.cpp
@@ -24,8 +27,9 @@ target_link_libraries(winx_tests PRIVATE
 target_include_directories(winx_tests SYSTEM PRIVATE "${xz_SOURCE_DIR}/src/liblzma/api")
 target_compile_definitions(winx_tests PRIVATE
     LZMA_API_STATIC
-    WINX_FAKE_SWIFT_PATH="$<TARGET_FILE:fake_swift>")
-add_dependencies(winx_tests fake_swift)
+    WINX_FAKE_SWIFT_PATH="$<TARGET_FILE:fake_swift>"
+    WINX_FAKE_SERVER_PATH="$<TARGET_FILE:fake_server>")
+add_dependencies(winx_tests fake_swift fake_server)
 
 include(Catch)
 catch_discover_tests(winx_tests)
