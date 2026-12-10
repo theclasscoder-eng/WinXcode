@@ -44,6 +44,10 @@ struct ProjectConfig {
 
     // bundleID when set, otherwise "<orgID>.<product>".
     std::string bundle_id_for(std::string_view product_name) const;
+    // The extension's own bundleID, or "<app bundle id>.<extension product>".
+    // iOS requires an extension's identifier to extend its app's.
+    static std::string extension_bundle_id(const ExtensionConfig& extension,
+                                           std::string_view app_bundle_id);
 };
 
 // What `swift package dump-package` says about the root package.
@@ -54,8 +58,15 @@ struct PackageInfo {
 };
 
 PackageInfo parse_package_dump(std::string_view json_text);
-// The library product that becomes the app: the configured one, or the only one.
+// The library product that becomes the app: the configured one, or the only
+// one that is not an app extension.
 std::string select_product(const ProjectConfig& config, const PackageInfo& package);
+
+// Checks the extensions listed in xtool.yml against the package and the app:
+// each must be a library product other than the app, with a unique bundle
+// identifier that extends the app's. Throws ProjectError naming the problem.
+void validate_extensions(const ProjectConfig& config, const PackageInfo& package,
+                         const std::string& app_product);
 
 bool is_valid_project_name(std::string_view name);
 // Writes a new SwiftUI project into `directory`, which must not exist yet.

@@ -94,6 +94,7 @@ private:
     void draw_dialogs();
     void draw_sign_in();
     void draw_new_project();
+    void draw_new_extension();
 
     Document* current_document();
     void open_file(const std::filesystem::path& path, int line = -1);
@@ -131,6 +132,10 @@ private:
     // Dialogs.
     SignIn sign_in_;
     bool new_project_open_ = false;
+    bool new_extension_open_ = false;
+    std::string new_extension_name_;
+    std::string new_extension_point_;
+    int new_extension_kind_ = 0;
     std::string new_project_name_ = "Hello";
     std::string new_project_org_ = "com.example";
     std::string new_project_location_;

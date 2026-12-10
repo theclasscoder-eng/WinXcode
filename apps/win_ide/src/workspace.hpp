@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "winx/extension.hpp"
 #include "winx/pipeline.hpp"
 #include "winx/project.hpp"
 #include "winx/swiftpm.hpp"
@@ -99,6 +100,14 @@ public:
     build::ProjectConfig& config() noexcept { return config_; }
     // Writes xtool.yml; returns an error message or an empty string.
     std::string save_config();
+    // Scaffolds an app extension (sources, Info.plist, xtool.yml, Package.swift).
+    // Returns an error message, or a note on any manual step left, or empty.
+    struct ExtensionOutcome {
+        bool ok = false;
+        std::string message;
+    };
+    ExtensionOutcome add_extension(const std::string& name, build::ExtensionKind kind,
+                                   const std::string& point);
     // Product name, known after the first build; the folder name until then.
     const std::string& scheme() const noexcept { return scheme_; }
     const std::string& deployment_target() const noexcept { return deployment_target_; }

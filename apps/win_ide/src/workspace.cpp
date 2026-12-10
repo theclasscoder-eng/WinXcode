@@ -229,11 +229,38 @@ std::string Workspace::save_config() {
     }
 }
 
+Workspace::ExtensionOutcome Workspace::add_extension(const std::string& name,
+                                                     build::ExtensionKind kind,
+                                                     const std::string& point) {
+    ExtensionOutcome outcome;
+    if (!has_project()) {
+        outcome.message = "Open a project first.";
+        return outcome;
+    }
+    try {
+        build::ExtensionRequest request;
+        request.project_dir = project_dir_;
+        request.name = name;
+        request.kind = kind;
+        request.point = point;
+        const build::ExtensionResult result = build::add_extension(request);
+        config_ = build::ProjectConfig::load(project_dir_);
+        tree_ = scan_project(project_dir_);
+        outcome.ok = true;
+        outcome.message = result.manual_steps;
+    } catch (const std::exception& error) {
+        outcome.message = error.what();
+    }
+    return outcome;
+}
+
 void Workspace::start_watcher() {
-    watcher_thread_ = std::jthread([shared = shared_, directory = project_dir_](std::stop_token stop) {
-        const HANDLE change = FindFirstChangeNotificationW(
-            directory.c_str(), TRUE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME);
-        if (change == INVALID_HANDLE_VALUE) return;
+    // Registered here rather than on the thread, so that a file created right
+    // after the project opens cannot slip in before the watch exists.
+    const HANDLE change = FindFirstChangeNotificationW(
+        project_dir_.c_str(), TRUE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME);
+    if (change == INVALID_HANDLE_VALUE) return;
+    watcher_thread_ = std::jthread([shared = shared_, change](std::stop_token stop) {
         while (!stop.stop_requested()) {
             if (WaitForSingleObject(change, 250) == WAIT_OBJECT_0) {
                 shared->tree_dirty = true;

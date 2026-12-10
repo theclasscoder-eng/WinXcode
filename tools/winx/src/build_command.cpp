@@ -6,6 +6,7 @@
 #include <iostream>
 #include <stop_token>
 
+#include "winx/extension.hpp"
 #include "winx/pipeline.hpp"
 #include "winx/project.hpp"
 #include "winx/sdk.hpp"
@@ -104,6 +105,28 @@ int run_new(const NewOptions& options) {
         build::create_project(directory, options.name, options.org_id);
         std::cout << "Created " << to_utf8(directory.wstring()) << "\n"
                   << "Next: cd " << options.name << " && winx dev\n";
+        return 0;
+    } catch (const build::ProjectError& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
+}
+
+int run_extension_add(const ExtensionOptions& options) {
+    try {
+        build::ExtensionRequest request;
+        request.project_dir = std::filesystem::absolute(to_wide(options.project_dir));
+        request.name = options.name;
+        request.kind = build::parse_extension_kind(options.kind).value_or(build::ExtensionKind::Widget);
+        request.point = options.point;
+        const build::ExtensionResult result = build::add_extension(request);
+        for (const auto& file : result.files) std::cout << "Created " << to_utf8(file.wstring()) << '\n';
+        std::cout << "Added " << options.name << " to xtool.yml";
+        if (result.package_updated) std::cout << " and Package.swift";
+        std::cout << ".\n";
+        if (!result.manual_steps.empty()) std::cout << result.manual_steps << '\n';
+        std::cout << "It gets its own bundle identifier, App ID and provisioning profile on the "
+                     "next `winx dev`.\n";
         return 0;
     } catch (const build::ProjectError& error) {
         std::cerr << "error: " << error.what() << '\n';

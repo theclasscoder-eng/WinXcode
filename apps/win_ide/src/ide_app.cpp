@@ -673,6 +673,18 @@ void IdeApp::draw_inspector() {
             }
         }
 
+        if (workspace_.has_project()) {
+            ImGui::SeparatorText("Extensions");
+            const build::ProjectConfig& config = workspace_.config();
+            if (config.extensions.empty()) ImGui::TextColored(kDim, "None");
+            for (const build::ExtensionConfig& extension : config.extensions) {
+                labelled(extension.product.c_str(),
+                         build::ProjectConfig::extension_bundle_id(
+                             extension, config.bundle_id_for(workspace_.scheme())));
+            }
+            if (ImGui::SmallButton("Add Extension...")) new_extension_open_ = true;
+        }
+
         ImGui::SeparatorText("Signing");
         if (signed_in_) {
             labelled("Account", account_summary_);
@@ -1143,9 +1155,63 @@ void IdeApp::draw_new_project() {
     ImGui::EndPopup();
 }
 
+void IdeApp::draw_new_extension() {
+    if (new_extension_open_ && !ImGui::IsPopupOpen("Add Extension")) ImGui::OpenPopup("Add Extension");
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(520 * scale_, 0), ImGuiCond_Appearing);
+    if (!ImGui::BeginPopupModal("Add Extension", nullptr, ImGuiWindowFlags_NoSavedSettings)) return;
+
+    ImGui::TextWrapped("Adds a target to this package that is built into the app's PlugIns "
+                       "folder and signed with its own provisioning profile.");
+    ImGui::Spacing();
+    const float width = 320 * scale_;
+    ImGui::SetNextItemWidth(width);
+    ImGui::InputText("Name", &new_extension_name_);
+    ImGui::SetNextItemWidth(width);
+    const char* kinds[] = {"Widget", "Notification service", "Other (extension point)"};
+    ImGui::Combo("Kind", &new_extension_kind_, kinds, 3);
+    const bool custom = new_extension_kind_ == 2;
+    if (custom) {
+        ImGui::SetNextItemWidth(width);
+        ImGui::InputTextWithHint("Extension point", "e.g. com.apple.share-services",
+                                 &new_extension_point_);
+    }
+    const bool valid = build::is_valid_project_name(new_extension_name_) &&
+                       (!custom || !new_extension_point_.empty());
+    if (!new_extension_name_.empty() && !build::is_valid_project_name(new_extension_name_)) {
+        ImGui::TextColored(kYellow, "Use letters, digits and underscores, starting with a letter.");
+    }
+    ImGui::Separator();
+    ImGui::BeginDisabled(!valid);
+    if (ImGui::Button("Add", ImVec2(120 * scale_, 0))) {
+        static constexpr build::ExtensionKind order[] = {build::ExtensionKind::Widget,
+                                                         build::ExtensionKind::NotificationService,
+                                                         build::ExtensionKind::Custom};
+        const auto outcome = workspace_.add_extension(new_extension_name_, order[new_extension_kind_],
+                                                      new_extension_point_);
+        if (outcome.ok) {
+            new_extension_open_ = false;
+            new_extension_name_.clear();
+            ImGui::CloseCurrentPopup();
+            if (!outcome.message.empty()) show_message("Finish adding the extension", outcome.message);
+        } else {
+            show_message("Cannot add the extension", outcome.message);
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(120 * scale_, 0))) {
+        new_extension_open_ = false;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
 void IdeApp::draw_dialogs() {
     draw_sign_in();
     draw_new_project();
+    draw_new_extension();
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
 
     if (about_open_ && !ImGui::IsPopupOpen("About WinXcode")) ImGui::OpenPopup("About WinXcode");

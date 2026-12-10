@@ -186,10 +186,18 @@ void sign_bundle(const fs::path& bundle, const SigningCredentials& credentials,
                 BundleSignOptions nested;
                 nested.log = options.log;
                 if (has_extension(entry, L".appex")) {
-                    nested.provisioning_profile = options.provisioning_profile;
-                    if (options.entitlements) {
-                        nested.entitlements = entitlements_for_nested(
-                            *options.entitlements, read_bundle_info(entry).identifier);
+                    const std::string identifier = read_bundle_info(entry).identifier;
+                    if (const auto own = options.nested_signing
+                                             ? options.nested_signing(identifier)
+                                             : std::nullopt) {
+                        nested.provisioning_profile = own->provisioning_profile;
+                        nested.entitlements = own->entitlements;
+                    } else {
+                        nested.provisioning_profile = options.provisioning_profile;
+                        if (options.entitlements) {
+                            nested.entitlements =
+                                entitlements_for_nested(*options.entitlements, identifier);
+                        }
                     }
                 }
                 sign_bundle(entry, credentials, nested);

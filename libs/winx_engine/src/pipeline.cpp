@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <format>
+#include <map>
 
 #include "winx/apple_id.hpp"
 #include "winx/auth_session.hpp"
@@ -170,6 +171,7 @@ PipelineResult run_pipeline(const PipelineOptions& options, const EventSink& sin
         bundle_request.executable = built.executable;
         bundle_request.bin_dir = built.bin_dir;
         bundle_request.output_dir = options.project_dir / L".build" / L"winx" / L"products";
+        bundle_request.extensions = built.extensions;
         const build::BundleResult bundled = build::assemble_bundle(bundle_request);
         for (const std::string& warning : bundled.warnings) {
             emit(sink, Event::Kind::Warning, warning);
@@ -198,12 +200,35 @@ PipelineResult run_pipeline(const PipelineOptions& options, const EventSink& sin
             material.entitlements =
                 merge_entitlements(material.entitlements, plist::load_file(path));
         }
+        // Each extension is its own App ID with its own profile.
+        std::map<std::string, codesign::NestedSigning> extension_signing;
+        std::vector<SigningMaterial> extension_materials;  // keeps their identities alive
+        for (const build::ExtensionBundle& extension : bundled.extensions) {
+            log("Provisioning extension " + extension.bundle_id);
+            SigningMaterial own =
+                options.provision ? options.provision(extension.bundle_id, target, log)
+                                  : provision_with_stored_sign_in(extension.bundle_id, target, log);
+            if (!extension.entitlements_path.empty()) {
+                const fs::path path = options.project_dir / to_wide(extension.entitlements_path);
+                own.entitlements = merge_entitlements(own.entitlements, plist::load_file(path));
+            }
+            extension_signing[extension.bundle_id] = {own.provisioning_profile, own.entitlements};
+            extension_materials.push_back(std::move(own));
+        }
 
         emit(sink, Event::Kind::Stage, "Signing");
         codesign::BundleSignOptions sign_options;
         sign_options.entitlements = material.entitlements;
         sign_options.provisioning_profile = material.provisioning_profile;
         sign_options.log = log;
+        if (!extension_signing.empty()) {
+            sign_options.nested_signing =
+                [&](const std::string& identifier) -> std::optional<codesign::NestedSigning> {
+                const auto found = extension_signing.find(identifier);
+                if (found == extension_signing.end()) return std::nullopt;
+                return found->second;
+            };
+        }
         codesign::sign_bundle(bundled.bundle, material.credentials, sign_options);
         if (const auto problems = codesign::verify_bundle(bundled.bundle); !problems.empty()) {
             result.error = "the signed bundle failed its self-check: " + problems.front();

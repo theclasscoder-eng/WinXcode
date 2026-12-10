@@ -119,11 +119,22 @@ std::optional<std::string> verify_cms(ByteView cms, ByteView content);
 
 // ---- Bundles -------------------------------------------------------------
 
+// What an app extension is signed with. Each extension has its own bundle
+// identifier, so it has its own App ID, provisioning profile and entitlements.
+struct NestedSigning {
+    Bytes provisioning_profile;
+    std::optional<plist::Value> entitlements;
+};
+
 struct BundleSignOptions {
     std::optional<plist::Value> entitlements;
     // Written to embedded.mobileprovision when not empty.
     Bytes provisioning_profile;
     std::function<void(const std::string&)> log;
+    // Asked for each nested .appex with its CFBundleIdentifier. Extensions it
+    // declines are signed with the parent's profile and derived entitlements.
+    std::function<std::optional<NestedSigning>(const std::string& bundle_identifier)>
+        nested_signing;
 };
 
 struct BundleInfo {

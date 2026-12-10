@@ -203,6 +203,19 @@ TEST_CASE("the workspace builds in the background and reports back", "[ide]") {
         CHECK(workspace.save_config().empty());
         CHECK(build::ProjectConfig::load(project).bundle_id == "org.sample.Renamed");
     }
+    SECTION("an extension added from the workspace shows up in the project") {
+        const auto outcome = workspace.add_extension("HelloWidget", build::ExtensionKind::Widget, {});
+        INFO(outcome.message);
+        CHECK(outcome.ok);
+        REQUIRE(workspace.config().extensions.size() == 1);
+        CHECK(workspace.config().extensions[0].product == "HelloWidget");
+        CHECK(fs::exists(project / "Sources" / "HelloWidget" / "HelloWidget.swift"));
+        // The same name again, or a bad one, is reported rather than thrown.
+        CHECK_FALSE(workspace.add_extension("HelloWidget", build::ExtensionKind::Widget, {}).ok);
+        const auto bad = workspace.add_extension("1x", build::ExtensionKind::Widget, {});
+        CHECK_FALSE(bad.ok);
+        CHECK_FALSE(bad.message.empty());
+    }
     SECTION("new files appear in the navigator without reopening") {
         write_text_file(project / "Notes.md", "hello");
         bool seen = false;

@@ -138,6 +138,20 @@ int main(int argc, char** argv) {
     create->add_option("name", new_options.name, "Project and product name")->required();
     create->add_option("--org-id", new_options.org_id, "Bundle identifier prefix");
 
+    winx::cli::ExtensionOptions extension_options;
+    CLI::App* extension = app.add_subcommand("extension", "Manage app extensions");
+    extension->require_subcommand(1);
+    CLI::App* extension_add = extension->add_subcommand(
+        "add", "Add a widget, notification service or custom extension to the project");
+    extension_add->add_option("name", extension_options.name, "Extension name (a Swift module name)")
+        ->required();
+    extension_add->add_option("-k,--kind", extension_options.kind, "Kind of extension")
+        ->check(CLI::IsMember({"widget", "notification-service", "custom"}));
+    extension_add->add_option("--point", extension_options.point,
+                              "NSExtensionPointIdentifier, for --kind custom");
+    extension_add->add_option("-C,--project", extension_options.project_dir,
+                              "Project directory (default: the current directory)");
+
     winx::cli::SdkOptions sdk_options;
     CLI::App* sdk = app.add_subcommand("sdk", "Manage the iOS SDK");
     sdk->require_subcommand(1);
@@ -162,6 +176,7 @@ int main(int argc, char** argv) {
             sdk_options.action = "status";
             return winx::cli::run_sdk(sdk_options);
         }
+        if (extension_add->parsed()) return winx::cli::run_extension_add(extension_options);
         if (setup->parsed()) return winx::cli::run_setup();
         if (install->parsed()) return winx::cli::run_install(device_options);
         if (uninstall->parsed()) return winx::cli::run_uninstall(device_options);

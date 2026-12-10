@@ -10,6 +10,7 @@ add_executable(winx_tests
     codesign_tests.cpp
     core_tests.cpp
     device_tests.cpp
+    extension_tests.cpp
     fake_device.cpp
     ide_tests.cpp
     infra_tests.cpp

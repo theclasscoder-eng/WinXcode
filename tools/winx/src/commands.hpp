@@ -81,6 +81,13 @@ struct NewOptions {
     std::string org_id = "com.example";
 };
 
+struct ExtensionOptions {
+    std::string name;
+    std::string kind = "widget";  // widget, notification-service or custom
+    std::string point;            // for custom
+    std::string project_dir = ".";
+};
+
 struct SdkOptions {
     std::string action;  // install, status
     std::string xip;
@@ -92,6 +99,7 @@ int run_build(const BuildOptions& options);
 int run_dev(const BuildOptions& options);
 int run_new(const NewOptions& options);
 int run_sdk(const SdkOptions& options);
+int run_extension_add(const ExtensionOptions& options);
 int run_setup();
 int run_install(const DeviceOptions& options);
 int run_uninstall(const DeviceOptions& options);
