@@ -2,6 +2,7 @@
 add_executable(fake_swift fake_swift.cpp)
 # Stands in for tools driven over stdin/stdout (language servers, debug adapters).
 add_executable(fake_server fake_server.cpp)
+target_link_libraries(fake_server PRIVATE nlohmann_json::nlohmann_json)
 
 add_executable(winx_tests
     apple_id_tests.cpp
@@ -15,6 +16,8 @@ add_executable(winx_tests
     fake_device.cpp
     ide_tests.cpp
     infra_tests.cpp
+    intelligence_tests.cpp
+    lsp_tests.cpp
     pair_record_tests.cpp
     plist_tests.cpp
     support.cpp
@@ -22,6 +25,7 @@ add_executable(winx_tests
 
 target_link_libraries(winx_tests PRIVATE
     winx::engine
+    winx::lsp
     win_ide_core
     Catch2::Catch2WithMain
     miniz liblzma

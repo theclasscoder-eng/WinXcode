@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <format>
+#include <limits>
 
 #include "imgui_internal.h"
 #include "imgui_stdlib.h"
@@ -13,8 +14,11 @@
 #include "winx/auth_session.hpp"
 #include "winx/files.hpp"
 #include "winx/identity.hpp"
+#include "winx/lsp.hpp"
 #include "winx/pair_record.hpp"
+#include "winx/sdk.hpp"
 #include "winx/sign_in.hpp"
+#include "winx/swiftpm.hpp"
 #include "winx/text.hpp"
 
 namespace winx::ide {
@@ -103,7 +107,10 @@ IdeApp::IdeApp(void* window, Fonts fonts, float scale)
     refresh_account();
 }
 
-IdeApp::~IdeApp() { cancel_sign_in(); }
+IdeApp::~IdeApp() {
+    cancel_sign_in();
+    intel_.stop();
+}
 
 void IdeApp::apply_style() {
     ImGuiStyle& style = ImGui::GetStyle();
@@ -195,6 +202,7 @@ void IdeApp::open_project(const fs::path& directory) {
     }
     documents_.clear();
     active_ = nullptr;
+    start_intelligence();
     // Start on the app's entry point when it is where the template puts it.
     const std::string scheme = workspace_.scheme();
     const fs::path entry = directory / L"Sources" / to_wide(scheme) / to_wide(scheme + "App.swift");
@@ -255,6 +263,14 @@ void IdeApp::open_file(const fs::path& path, int line) {
     }
     editor.SetText(*text);
     document->saved_undo_index = editor.GetUndoIndex();
+    document->swift = extension == L".swift";
+    if (document->swift) {
+        document->synced = true;
+        document->synced_undo = editor.GetUndoIndex();
+        intel_.opened(path, *text);
+        configure_completion(*document);
+        refresh_squiggles(*document);
+    }
     if (line > 0) {
         editor.SetCursor(TextEditor::DocPos(static_cast<std::size_t>(line - 1), 0));
         editor.ScrollToLine(static_cast<std::size_t>(line - 1));
@@ -267,6 +283,10 @@ bool IdeApp::save(Document& document) {
     try {
         write_text_file(document.path, document.editor.GetText());
         document.saved_undo_index = document.editor.GetUndoIndex();
+        if (document.swift) {
+            sync_document(document);
+            intel_.saved(document.path);
+        }
         return true;
     } catch (const std::exception& error) {
         show_message("Cannot save", error.what());
@@ -638,6 +658,7 @@ void IdeApp::draw_editor() {
                 ImGui::PushID(document.get());
                 if (ImGui::BeginTabItem(document->title.c_str(), &document->keep_open, flags)) {
                     active_ = document.get();
+                    if (document->swift) sync_document(*document);
                     ImGui::PushFont(fonts_.mono);
                     document->editor.Render("##text", ImGui::GetContentRegionAvail());
                     ImGui::PopFont();
@@ -660,6 +681,7 @@ void IdeApp::draw_editor() {
     std::erase_if(documents_, [&](const auto& document) {
         if (document->keep_open) return false;
         if (document.get() == active_) active_ = nullptr;
+        if (document->swift) intel_.closed(document->path);
         return true;
     });
 }
@@ -708,6 +730,11 @@ void IdeApp::draw_inspector() {
                              extension, config.bundle_id_for(workspace_.scheme())));
             }
             if (ImGui::SmallButton("Add Extension...")) new_extension_open_ = true;
+        }
+
+        if (workspace_.has_project()) {
+            ImGui::SeparatorText("Code completion");
+            draw_intelligence_status();
         }
 
         ImGui::SeparatorText("Signing");
@@ -1300,6 +1327,205 @@ void IdeApp::draw_dialogs() {
     }
 }
 
+// ---- code intelligence ------------------------------------------------------
+
+namespace {
+
+const ImU32 kSquiggleError = IM_COL32(240, 90, 90, 255);
+const ImU32 kSquiggleWarning = IM_COL32(230, 190, 70, 255);
+const ImU32 kSquiggleInfo = IM_COL32(110, 165, 240, 255);
+
+}  // namespace
+
+void IdeApp::start_intelligence() {
+    intel_.stop();
+    delivered_serial_ = 0;
+    if (!workspace_.has_project()) return;
+    std::optional<fs::path> swift;
+    try {
+        swift = build::find_toolchain().swift;
+    } catch (const std::exception&) {
+        // No Swift toolchain: a sourcekit-lsp on PATH can still be tried.
+    }
+    intel_.start(workspace_.project_dir(), lsp::find_sourcekit_lsp(swift));
+}
+
+IdeApp::Document* IdeApp::find_document(const fs::path& path) {
+    for (const auto& document : documents_) {
+        std::error_code ec;
+        if (document->path == path || fs::equivalent(document->path, path, ec)) return document.get();
+    }
+    return nullptr;
+}
+
+void IdeApp::sync_document(Document& document) {
+    const std::size_t undo = document.editor.GetUndoIndex();
+    if (document.synced && undo == document.synced_undo) return;
+    document.synced = true;
+    document.synced_undo = undo;
+    intel_.changed(document.path, document.editor.GetText());
+}
+
+void IdeApp::configure_completion(Document& document) {
+    TextEditor::AutoCompleteConfig config;
+    config.triggerOnTyping = true;
+    config.triggerOnShortcut = true;
+    config.suggestionWidth = 40;
+    config.userData = &document;
+    config.callback = [this](TextEditor::AutoCompleteState& state) {
+        complete(*static_cast<Document*>(state.userData), state);
+    };
+    document.editor.SetAutoCompleteConfig(&config);
+}
+
+namespace {
+
+// What to offer for a server answer, given the word being typed.
+std::vector<std::string> suggestions_from(const CompletionResult& result, std::string_view line_text,
+                                          int line, int word_start, std::string_view prefix) {
+    std::vector<std::string> suggestions;
+    for (const lsp::CompletionItem* item : CodeIntelligence::filter(result.list, prefix)) {
+        auto text = CodeIntelligence::completion_text(*item, line_text, line, word_start);
+        if (!text || text->empty()) continue;
+        if (std::find(suggestions.begin(), suggestions.end(), *text) == suggestions.end()) {
+            suggestions.push_back(std::move(*text));
+        }
+    }
+    return suggestions;
+}
+
+}  // namespace
+
+// Called by the editor, while rendering, whenever it wants suggestions for the
+// word under the cursor. The server answers later, so most calls end by
+// promising suggestions that deliver_completion() hands over.
+void IdeApp::complete(Document& document, TextEditor::AutoCompleteState& state) {
+    state.suggestionsPromise = false;
+    state.suggestions.clear();
+    document.has_word = false;
+    if (intel_.state() != CodeIntelligence::State::Ready || state.inComment || state.inString) return;
+
+    sync_document(document);
+    const int line = static_cast<int>(state.searchTermStart.line);
+    const std::string line_text = document.editor.GetLineText(state.searchTermStart.line);
+    const int word_start = CodeIntelligence::utf16_column(line_text, state.searchTermStart.index);
+    const int cursor = CodeIntelligence::utf16_column(line_text, state.searchTermEnd.index);
+    document.has_word = true;
+    document.word_line = line;
+    document.word_start = word_start;
+    document.word_prefix = state.searchTerm;
+
+    const auto& cached = intel_.completion();
+    if (cached && cached->covers(document.path, line, word_start, state.searchTerm)) {
+        state.suggestions = suggestions_from(*cached, line_text, line, word_start, state.searchTerm);
+        return;
+    }
+    intel_.request_completion(document.path, lsp::Position{line, cursor}, std::nullopt,
+                              CompletionAnchor{word_start, state.searchTerm});
+    state.suggestionsPromise = true;
+}
+
+void IdeApp::deliver_completion() {
+    const auto& result = intel_.completion();
+    if (!result || result->serial == delivered_serial_) return;
+    delivered_serial_ = result->serial;
+    Document* document = find_document(result->file);
+    if (!document || !document->has_word || document != active_) return;
+    // The user kept typing: the editor asks again and the new word is served
+    // from this answer or a fresh request.
+    const int line = document->word_line;
+    if (!result->covers(document->path, line, document->word_start, document->word_prefix)) return;
+    const std::string line_text = document->editor.GetLineText(static_cast<std::size_t>(line));
+    document->editor.SetAutoCompleteSuggestions(
+        suggestions_from(*result, line_text, line, document->word_start, document->word_prefix));
+}
+
+void IdeApp::refresh_squiggles(Document& document) {
+    TextEditor& editor = document.editor;
+    editor.ClearSquiggles();
+    const auto* diagnostics = intel_.diagnostics(document.path);
+    if (!diagnostics) return;
+    for (const lsp::Diagnostic& diagnostic : *diagnostics) {
+        const auto first = static_cast<std::size_t>(std::max(diagnostic.range.start.line, 0));
+        if (first >= editor.GetLineCount()) continue;
+        auto last = static_cast<std::size_t>(std::max(diagnostic.range.end.line, 0));
+        if (last >= editor.GetLineCount()) last = first;
+        const std::string first_text = editor.GetLineText(first);
+        const std::size_t from = CodeIntelligence::glyph_index(first_text, diagnostic.range.start.character);
+        std::size_t to = from + 1;
+        if (last != first) {
+            to = CodeIntelligence::glyph_index(first_text, std::numeric_limits<int>::max());
+            last = first;
+        } else if (diagnostic.range.end.line == diagnostic.range.start.line) {
+            to = std::max(from + 1,
+                          CodeIntelligence::glyph_index(first_text, diagnostic.range.end.character));
+        }
+        const ImU32 color = diagnostic.severity == 1   ? kSquiggleError
+                            : diagnostic.severity == 2 ? kSquiggleWarning
+                                                       : kSquiggleInfo;
+        editor.AddSquiggle(TextEditor::DocPos(first, from), TextEditor::DocPos(last, to),
+                           static_cast<std::size_t>(diagnostic.severity), color, diagnostic.message);
+    }
+}
+
+void IdeApp::draw_intelligence_status() {
+    using State = CodeIntelligence::State;
+    const State state = intel_.state();
+    switch (state) {
+        case State::Starting:
+            ImGui::TextColored(kDim, "Starting sourcekit-lsp...");
+            break;
+        case State::Ready:
+            status_dot(true);
+            ImGui::TextUnformatted("sourcekit-lsp is running");
+            break;
+        case State::NoServer:
+            status_dot(false);
+            ImGui::TextUnformatted("sourcekit-lsp not found");
+            break;
+        case State::Failed:
+            status_dot(false);
+            ImGui::TextUnformatted("sourcekit-lsp stopped");
+            break;
+        case State::Off:
+            ImGui::TextColored(kDim, "Off");
+            break;
+    }
+    if (!intel_.message().empty() && state != State::Ready) {
+        ImGui::TextColored(kDim, "%s", intel_.message().c_str());
+    }
+    if (ImGui::IsItemHovered() && !intel_.server_log().empty()) {
+        std::string tip;
+        const auto& log = intel_.server_log();
+        for (std::size_t i = log.size() > 8 ? log.size() - 8 : 0; i < log.size(); ++i) {
+            tip += log[i];
+            tip += '\n';
+        }
+        ImGui::SetTooltip("%s", tip.c_str());
+    }
+    if (ImGui::SmallButton("Restart")) start_intelligence();
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Configure for iOS")) {
+        try {
+            const auto written =
+                lsp::write_ios_config(workspace_.project_dir(), build::default_sdk_dir());
+            if (written == lsp::ConfigResult::AlreadyExists) {
+                show_message("Code completion",
+                             ".sourcekit-lsp/config.json already exists; it was left as it is.");
+            } else {
+                start_intelligence();
+            }
+        } catch (const std::exception& error) {
+            show_message("Code completion", error.what());
+        }
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip(
+            "Writes .sourcekit-lsp/config.json so completion resolves iOS APIs\n"
+            "(UIKit, SwiftUI) using the SDK installed by `winx sdk install`.");
+    }
+}
+
 void IdeApp::frame() {
     const std::size_t issues_before = workspace_.diagnostics().size();
     const bool was_running = workspace_.running();
@@ -1310,6 +1536,13 @@ void IdeApp::frame() {
         if (!workspace_.last_succeeded() && !workspace_.diagnostics().empty()) focus_issues_ = true;
     }
     (void)issues_before;
+
+    if (intel_.poll()) {
+        for (const auto& document : documents_) {
+            if (document->swift) refresh_squiggles(*document);
+        }
+    }
+    deliver_completion();
 
     handle_shortcuts();
     draw_menu_bar();

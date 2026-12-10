@@ -11,6 +11,7 @@
 
 #include "TextEditor.h"
 #include "imgui.h"
+#include "code_intelligence.hpp"
 #include "winx/apple_id.hpp"
 #include "workspace.hpp"
 
@@ -50,6 +51,14 @@ private:
         std::size_t saved_undo_index = 0;
         bool keep_open = true;
         bool select = false;  // bring the tab to the front on the next frame
+        // Code intelligence bookkeeping.
+        bool swift = false;               // sourcekit-lsp is asked about this file
+        bool synced = false;              // the server has been given some text
+        std::size_t synced_undo = 0;      // undo index of the text it was last given
+        bool has_word = false;            // the editor has a word under completion...
+        int word_line = 0;                // ...on this line,
+        int word_start = 0;               // ...starting at this UTF-16 column,
+        std::string word_prefix;          // ...with this much typed
         bool dirty() const { return editor.GetUndoIndex() != saved_undo_index; }
     };
 
@@ -107,6 +116,16 @@ private:
     void cancel_sign_in();
     void refresh_account();
 
+    // Code completion and diagnostics (sourcekit-lsp).
+    void start_intelligence();
+    void configure_completion(Document& document);
+    void sync_document(Document& document);
+    void complete(Document& document, TextEditor::AutoCompleteState& state);
+    void deliver_completion();
+    void refresh_squiggles(Document& document);
+    void draw_intelligence_status();
+    Document* find_document(const std::filesystem::path& path);
+
     void* window_;
     Fonts fonts_;
     float scale_;
@@ -114,6 +133,8 @@ private:
 
     std::vector<std::unique_ptr<Document>> documents_;
     Document* active_ = nullptr;
+    CodeIntelligence intel_;
+    std::size_t delivered_serial_ = 0;
     bool layout_built_ = false;
 
     // Console.
