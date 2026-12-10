@@ -20,6 +20,7 @@
 #include "winx/sign_in.hpp"
 #include "winx/swiftpm.hpp"
 #include "winx/text.hpp"
+#include "winx/version.hpp"
 
 namespace winx::ide {
 namespace {
@@ -1317,7 +1318,7 @@ void IdeApp::draw_dialogs() {
     ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     if (ImGui::BeginPopupModal("About WinXcode", nullptr, ImGuiWindowFlags_AlwaysAutoResize |
                                                               ImGuiWindowFlags_NoSavedSettings)) {
-        ImGui::TextUnformatted("WinXcode 0.1");
+        ImGui::TextUnformatted("WinXcode " WINX_VERSION_STRING);
         ImGui::TextColored(kDim, "A native Windows toolchain for iOS apps, modelled on xtool.");
         ImGui::Spacing();
         ImGui::TextUnformatted("Not affiliated with or endorsed by Apple Inc.");

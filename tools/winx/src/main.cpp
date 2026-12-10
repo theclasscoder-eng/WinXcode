@@ -6,12 +6,14 @@
 #include <iostream>
 
 #include "commands.hpp"
+#include "winx/version.hpp"
 
 int main(int argc, char** argv) {
     // Device names are UTF-8 and often contain non-ASCII punctuation.
     SetConsoleOutputCP(CP_UTF8);
 
     CLI::App app{"WinXcode: build, sign and install iOS apps from Windows"};
+    app.set_version_flag("--version", WINX_VERSION_STRING);
     argv = app.ensure_utf8(argv);
     app.require_subcommand(1);
 

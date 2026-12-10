@@ -1,0 +1,86 @@
+name: Release
+
+# Push a tag such as v0.2.0 (the number must match project VERSION in
+# CMakeLists.txt) to build, test and publish the zip, the installer and the
+# package-manager manifests.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag against the project version
+        shell: pwsh
+        run: |
+          $match = Select-String -Path CMakeLists.txt -Pattern 'VERSION\s+(\d+\.\d+\.\d+)' | Select-Object -First 1
+          $version = $match.Matches[0].Groups[1].Value
+          if ("v$version" -ne '${{ github.ref_name }}') {
+            throw "Tag ${{ github.ref_name }} does not match the project version $version"
+          }
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Configure (static runtime)
+        run: cmake --preset vs2022-x64 -DWINX_STATIC_CRT=ON
+
+      - name: Build
+        run: cmake --build --preset release
+
+      - name: Test
+        run: ctest --preset release
+
+      - name: Package the zip
+        shell: pwsh
+        run: |
+          cpack --config build/CPackConfig.cmake -C Release -B dist
+          if (-not (Test-Path "dist/WinXcode-$env:VERSION-win64.zip")) { throw 'the zip was not produced' }
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          cmake --install build --config Release --prefix staging
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DAppVersion=$env:VERSION" "/DSourceDir=$PWD\staging" "/DOutputDir=$PWD\dist" packaging/inno/winxcode.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed' }
+
+      - name: Checksums and manifests
+        shell: pwsh
+        run: |
+          $zip = "dist/WinXcode-$env:VERSION-win64.zip"
+          $setup = "dist/WinXcode-$env:VERSION-setup.exe"
+          $lines = foreach ($file in $zip, $setup) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path -Leaf $file)"
+          }
+          $lines | Set-Content -Path dist/SHA256SUMS.txt -Encoding ascii
+          pwsh packaging/render-manifests.ps1 -Version $env:VERSION -Zip $zip -Installer $setup -Output dist/manifests
+          Compress-Archive -Path dist/manifests/* -DestinationPath "dist/WinXcode-$env:VERSION-manifests.zip"
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = @"
+          Windows x64 builds. The binaries are not code-signed, so SmartScreen may warn on first run
+          ("More info", then "Run anyway"); compare the SHA-256 in SHA256SUMS.txt if in doubt.
+
+          - ``WinXcode-$env:VERSION-setup.exe``: installer (per user, optional PATH entry)
+          - ``WinXcode-$env:VERSION-win64.zip``: portable; also what Scoop installs
+          - ``WinXcode-$env:VERSION-manifests.zip``: winget and Scoop manifests for this release
+          "@
+          gh release create '${{ github.ref_name }}' `
+            "dist/WinXcode-$env:VERSION-win64.zip" `
+            "dist/WinXcode-$env:VERSION-setup.exe" `
+            "dist/WinXcode-$env:VERSION-manifests.zip" `
+            dist/SHA256SUMS.txt `
+            --title "WinXcode $env:VERSION" --generate-notes --notes $notes

@@ -1,4 +1,5 @@
 #include "winx/usbmux.hpp"
+#include "winx/version.hpp"
 
 #include <algorithm>
 #include <array>
@@ -143,7 +144,7 @@ UsbmuxClient::UsbmuxClient(const UsbmuxEndpoint& endpoint)
 
 plist::Value UsbmuxClient::request(plist::Dict message) {
     message.set("BundleID", "dev.winxcode.winx");
-    message.set("ClientVersionString", "winxcode-0.1.0");
+    message.set("ClientVersionString", "winxcode-" WINX_VERSION_STRING);
     message.set("ProgName", "winx");
     message.set("kLibUSBMuxVersion", 3);
     usbmux_wire::write_packet(socket_, plist::Value(std::move(message)), ++tag_);
