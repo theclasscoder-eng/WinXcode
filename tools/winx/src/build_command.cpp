@@ -4,12 +4,16 @@
 
 #include <format>
 #include <iostream>
+#include <optional>
 #include <stop_token>
+#include <thread>
 
+#include "winx/debug_session.hpp"
 #include "winx/extension.hpp"
 #include "winx/pipeline.hpp"
 #include "winx/project.hpp"
 #include "winx/sdk.hpp"
+#include "winx/process.hpp"
 #include "winx/swiftpm.hpp"
 #include "winx/usbmux.hpp"
 #include "winx/text.hpp"
@@ -34,7 +38,7 @@ const char* severity_name(build::Diagnostic::Severity severity) {
 }
 
 int run_pipeline_command(const BuildOptions& options, bool sign, bool install,
-                         bool export_ipa = false) {
+                         bool export_ipa = false, engine::PipelineResult* out = nullptr) {
     engine::PipelineOptions pipeline;
     pipeline.project_dir = std::filesystem::absolute(to_wide(options.project_dir));
     pipeline.udid = options.udid;
@@ -101,6 +105,7 @@ int run_pipeline_command(const BuildOptions& options, bool sign, bool install,
         std::cerr << "error: " << result.error << '\n';
         return result.cancelled ? 130 : 1;
     }
+    if (out) *out = result;
     if (export_ipa) {
         std::cout << "Exported " << result.bundle_id << " to " << to_utf8(result.ipa.wstring()) << '\n';
         if (pipeline.export_ipa->method == engine::ExportMethod::AppStore) {
@@ -114,7 +119,7 @@ int run_pipeline_command(const BuildOptions& options, bool sign, bool install,
     }
     std::cout << (install ? "Installed " : sign ? "Signed " : "Built ") << result.bundle_id << " at "
               << to_utf8(result.bundle.wstring()) << '\n';
-    if (install) std::cout << "Tap the app on the device to launch it.\n";
+    if (install && !out) std::cout << "Tap the app on the device to launch it.\n";
     return 0;
 }
 
@@ -123,6 +128,94 @@ int run_pipeline_command(const BuildOptions& options, bool sign, bool install,
 int run_build(const BuildOptions& options) { return run_pipeline_command(options, false, false); }
 
 int run_dev(const BuildOptions& options) { return run_pipeline_command(options, true, true); }
+
+namespace {
+
+// Runs a program attached to this console and waits for it, leaving Ctrl-C
+// to it (lldb uses it to interrupt the app).
+int run_in_console(const std::filesystem::path& program, const std::vector<std::string>& arguments) {
+    std::string command = process::quote_argument(to_utf8(program.wstring()));
+    for (const std::string& argument : arguments) command += " " + process::quote_argument(argument);
+    std::wstring wide = to_wide(command);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION info{};
+    if (!CreateProcessW(nullptr, wide.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &info)) {
+        std::cerr << "error: cannot start " << to_utf8(program.wstring()) << " (error "
+                  << GetLastError() << ")\n";
+        return 1;
+    }
+    SetConsoleCtrlHandler(nullptr, TRUE);
+    WaitForSingleObject(info.hProcess, INFINITE);
+    SetConsoleCtrlHandler(nullptr, FALSE);
+    DWORD code = 0;
+    GetExitCodeProcess(info.hProcess, &code);
+    CloseHandle(info.hThread);
+    CloseHandle(info.hProcess);
+    return static_cast<int>(code);
+}
+
+}  // namespace
+
+int run_debug(const BuildOptions& options) {
+    engine::PipelineResult built;
+    if (const int code = run_pipeline_command(options, true, true, false, &built); code != 0) return code;
+
+    try {
+        std::optional<std::filesystem::path> swift;
+        if (!options.swift_path.empty()) swift = to_wide(options.swift_path);
+        std::optional<std::filesystem::path> lldb;
+        if (!options.lldb_path.empty()) {
+            lldb = to_wide(options.lldb_path);
+        } else {
+            try {
+                const build::Toolchain toolchain = build::find_toolchain(swift);
+                if (std::filesystem::is_regular_file(toolchain.bin_dir / L"lldb.exe")) {
+                    lldb = toolchain.bin_dir / L"lldb.exe";
+                }
+            } catch (const build::BuildError&) {
+            }
+            if (!lldb) lldb = process::find_on_path(L"lldb.exe");
+        }
+        if (!lldb && !options.relay_only) {
+            std::cerr << "error: lldb.exe was not found next to swift.exe or on PATH; pass --lldb, or "
+                         "use --relay-only and attach a debugger yourself\n";
+            return 1;
+        }
+
+        engine::DebugTarget target;
+        target.udid = options.udid;
+        target.connection = device::parse_connection_preference(options.connection)
+                                .value_or(device::ConnectionPreference::Any);
+        target.bundle_id = built.bundle_id;
+        target.bundle = built.bundle;
+        target.arguments = options.app_arguments;
+        const debug::AttachPlan plan = engine::prepare_device_debug(
+            target, [](const std::string& text) { std::cout << text << '\n'; }, g_stop.get_token());
+
+        std::vector<std::string> arguments;
+        for (const std::string& command : engine::lldb_attach_commands(plan)) {
+            arguments.push_back("-o");
+            arguments.push_back(command);
+        }
+        std::cout << "The app is on the device, held at its first instruction.\n";
+        if (options.relay_only) {
+            std::cout << "Attach with:\n";
+            for (const std::string& command : engine::lldb_attach_commands(plan)) {
+                std::cout << "  (lldb) " << command << '\n';
+            }
+            std::cout << "Press Ctrl-C to end the session.\n";
+            SetConsoleCtrlHandler(on_control, TRUE);
+            while (!g_stop.stop_requested()) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            return 0;
+        }
+        std::cout << "Type `continue` to run it. `quit` ends the session.\n";
+        return run_in_console(*lldb, arguments);
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
+}
 
 int run_export(const BuildOptions& options) {
     return run_pipeline_command(options, true, false, true);

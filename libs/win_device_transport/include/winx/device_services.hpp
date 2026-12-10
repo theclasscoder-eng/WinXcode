@@ -90,6 +90,15 @@ struct InstalledApp {
     std::string version;
 };
 
+// Where an installed app lives on the device.
+struct AppLocation {
+    std::string bundle_id;
+    std::string bundle_path;  // the .app directory
+    std::string executable;   // CFBundleExecutable
+    // The Mach-O file inside the bundle, the way debugserver wants it named.
+    std::string executable_path() const { return bundle_path + "/" + executable; }
+};
+
 class InstallationProxy {
 public:
     using Progress = std::function<void(const InstallProgress&)>;
@@ -105,6 +114,8 @@ public:
                  Package package = Package::UnpackedApp);
     void uninstall(std::string_view bundle_id, const Progress& progress = {});
     std::vector<InstalledApp> list_user_apps();
+    // Nullopt when the app is not installed.
+    std::optional<AppLocation> lookup(std::string_view bundle_id);
 
 private:
     void run(const plist::Value& command, const Progress& progress,
@@ -126,6 +137,7 @@ void install_app(DeviceConnection& device, const std::filesystem::path& bundle,
 void install_ipa(DeviceConnection& device, const std::filesystem::path& ipa,
                  const StageProgress& progress = {});
 void uninstall_app(DeviceConnection& device, std::string_view bundle_id);
+std::optional<AppLocation> locate_app(DeviceConnection& device, std::string_view bundle_id);
 std::vector<InstalledApp> list_apps(DeviceConnection& device);
 
 // iOS 16 and later refuse to launch development-signed apps until Developer

@@ -322,6 +322,35 @@ std::vector<InstalledApp> InstallationProxy::list_user_apps() {
     return apps;
 }
 
+std::optional<AppLocation> InstallationProxy::lookup(std::string_view bundle_id) {
+    std::optional<AppLocation> found;
+    const plist::Value command = plist::Dict{
+        {"Command", "Lookup"},
+        {"ClientOptions",
+         plist::Dict{{"BundleIDs", plist::Array{std::string(bundle_id)}},
+                     {"ReturnAttributes",
+                      plist::Array{"CFBundleIdentifier", "Path", "CFBundleExecutable"}}}}};
+    run(command, {}, [&](const plist::Value& message) {
+        const plist::Value* results = message.find("LookupResult");
+        if (!results || !results->is<plist::Dict>()) return;
+        const plist::Value* entry = results->find(std::string(bundle_id));
+        if (!entry || !entry->is<plist::Dict>()) return;
+        AppLocation location;
+        location.bundle_id = std::string(bundle_id);
+        location.bundle_path = entry->string_at("Path").value_or("");
+        location.executable = entry->string_at("CFBundleExecutable").value_or("");
+        if (!location.bundle_path.empty() && !location.executable.empty()) {
+            found = std::move(location);
+        }
+    });
+    return found;
+}
+
+std::optional<AppLocation> locate_app(DeviceConnection& device, std::string_view bundle_id) {
+    InstallationProxy proxy(device.start_service("com.apple.mobile.installation_proxy"));
+    return proxy.lookup(bundle_id);
+}
+
 void install_app(DeviceConnection& device, const fs::path& bundle, const StageProgress& progress) {
     if (!fs::is_directory(bundle) || !fs::is_regular_file(bundle / L"Info.plist")) {
         throw InstallError("not an app bundle: " + to_utf8(bundle.wstring()), "NotABundle");

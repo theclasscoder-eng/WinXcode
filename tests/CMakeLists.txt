@@ -10,6 +10,7 @@ add_executable(winx_tests
     build_tests.cpp
     codesign_tests.cpp
     core_tests.cpp
+    debug_tests.cpp
     device_tests.cpp
     extension_tests.cpp
     ipa_tests.cpp
@@ -18,6 +19,7 @@ add_executable(winx_tests
     infra_tests.cpp
     intelligence_tests.cpp
     lsp_tests.cpp
+    debugger_tests.cpp
     pair_record_tests.cpp
     plist_tests.cpp
     support.cpp
@@ -26,6 +28,7 @@ add_executable(winx_tests
 target_link_libraries(winx_tests PRIVATE
     winx::engine
     winx::lsp
+    winx::debug
     win_ide_core
     Catch2::Catch2WithMain
     miniz liblzma

@@ -1,5 +1,7 @@
 add_library(win_device_transport STATIC
     src/device_services.cpp
+    src/debug_services.cpp
+    src/gdb_remote.cpp
     src/lockdown.cpp
     src/pair_record.cpp
     src/tls.cpp

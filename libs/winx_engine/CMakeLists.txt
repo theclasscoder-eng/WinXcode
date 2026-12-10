@@ -1,4 +1,5 @@
 add_library(winx_engine STATIC
+    src/debug_session.cpp
     src/ipa.cpp
     src/pipeline.cpp
     src/sign_in.cpp)
@@ -10,4 +11,5 @@ target_link_libraries(winx_engine PUBLIC
     winx::device_transport
     winx::dev_auth
     winx::codesign
-    winx::build_driver)
+    winx::build_driver
+    winx::debug)

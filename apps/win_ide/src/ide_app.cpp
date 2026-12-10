@@ -200,6 +200,7 @@ void IdeApp::open_project(const fs::path& directory) {
         show_message("Cannot open project", error);
         return;
     }
+    debugger_.stop();
     documents_.clear();
     active_ = nullptr;
     start_intelligence();
@@ -349,6 +350,17 @@ void IdeApp::handle_shortcuts() {
         workspace_.start(RunMode::Build);
     }
     if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Period, global)) workspace_.stop();
+    if (ImGui::Shortcut(ImGuiKey_F5, global)) debug_continue_or_start();
+    if (ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_F5, global)) {
+        debugger_.stop();
+        ++debug_revision_;
+    }
+    if (ImGui::Shortcut(ImGuiKey_F10, global)) debugger_.step_over();
+    if (ImGui::Shortcut(ImGuiKey_F11, global)) debugger_.step_in();
+    if (ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_F11, global)) debugger_.step_out();
+    if (ImGui::Shortcut(ImGuiKey_F9, global)) {
+        if (Document* document = current_document()) toggle_breakpoint(*document);
+    }
     if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_W, global)) {
         if (Document* document = current_document()) document->keep_open = false;
     }
@@ -428,6 +440,30 @@ void IdeApp::draw_menu_bar() {
                             !workspace_.last_export().empty())) {
             const std::wstring argument = L"/select,\"" + workspace_.last_export().wstring() + L"\"";
             ShellExecuteW(nullptr, L"open", L"explorer.exe", argument.c_str(), nullptr, SW_SHOWNORMAL);
+        }
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("Debug")) {
+        const bool stopped = debugger_.state() == debug::State::Stopped;
+        const bool can_start = has_project && !workspace_.running() && !debugger_.active();
+        if (ImGui::MenuItem(stopped ? "Continue" : "Start Debugging", "F5", false,
+                            stopped || can_start)) {
+            debug_continue_or_start();
+        }
+        if (ImGui::MenuItem("Pause", nullptr, false, debugger_.state() == debug::State::Running)) {
+            debugger_.pause();
+        }
+        if (ImGui::MenuItem("Stop Debugging", "Shift+F5", false, debugger_.active())) {
+            debugger_.stop();
+            ++debug_revision_;
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Step Over", "F10", false, stopped)) debugger_.step_over();
+        if (ImGui::MenuItem("Step Into", "F11", false, stopped)) debugger_.step_in();
+        if (ImGui::MenuItem("Step Out", "Shift+F11", false, stopped)) debugger_.step_out();
+        ImGui::Separator();
+        if (ImGui::MenuItem("Toggle Breakpoint", "F9", false, document != nullptr)) {
+            toggle_breakpoint(*document);
         }
         ImGui::EndMenu();
     }
@@ -659,6 +695,7 @@ void IdeApp::draw_editor() {
                 if (ImGui::BeginTabItem(document->title.c_str(), &document->keep_open, flags)) {
                     active_ = document.get();
                     if (document->swift) sync_document(*document);
+                    if (document->marker_revision != debug_revision_) refresh_debug_markers(*document);
                     ImGui::PushFont(fonts_.mono);
                     document->editor.Render("##text", ImGui::GetContentRegionAvail());
                     ImGui::PopFont();
@@ -888,6 +925,16 @@ void IdeApp::draw_console() {
                     ImGui::PopID();
                 }
                 ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+
+            ImGuiTabItemFlags debug_flags = ImGuiTabItemFlags_None;
+            if (focus_debug_) {
+                debug_flags |= ImGuiTabItemFlags_SetSelected;
+                focus_debug_ = false;
+            }
+            if (ImGui::BeginTabItem("Debug", nullptr, debug_flags)) {
+                draw_debug_tab();
                 ImGui::EndTabItem();
             }
 
@@ -1327,6 +1374,212 @@ void IdeApp::draw_dialogs() {
     }
 }
 
+// ---- debugging --------------------------------------------------------------
+
+void IdeApp::debug_continue_or_start() {
+    if (debugger_.state() == debug::State::Stopped) {
+        debugger_.resume();
+        ++debug_revision_;
+    } else if (workspace_.has_project() && !workspace_.running() && !debugger_.active()) {
+        save_all();
+        workspace_.start(RunMode::Debug);
+    }
+}
+
+void IdeApp::start_debugging(const Workspace::DebugBuild& build) {
+    std::optional<fs::path> swift;
+    try {
+        swift = build::find_toolchain().swift;
+    } catch (const std::exception&) {
+    }
+    const auto adapter = debug::find_debug_adapter(swift);
+    if (!adapter) {
+        show_message("Cannot debug",
+                     "lldb-dap.exe was not found next to swift.exe or on PATH. It ships with the "
+                     "Swift toolchain for Windows; install or repair the toolchain, or use "
+                     "`winx debug` from a terminal to debug with lldb.exe instead.");
+        return;
+    }
+    engine::DebugTarget target;
+    target.udid = build.udid;
+    target.connection = build.connection;
+    target.bundle_id = build.bundle_id;
+    target.bundle = build.bundle;
+    debug::Options options;
+    options.adapter = *adapter;
+    options.prepare = [target](const debug::Status& status, std::stop_token stop) {
+        return engine::prepare_device_debug(target, status, stop);
+    };
+    debugger_.start(std::move(options));
+    focus_debug_ = true;
+    ++debug_revision_;
+}
+
+void IdeApp::toggle_breakpoint(Document& document) {
+    const int line = static_cast<int>(document.editor.GetMainCursorPosition().line) + 1;
+    std::vector<int> lines;
+    if (const auto found = debugger_.breakpoints().find(document.path);
+        found != debugger_.breakpoints().end()) {
+        lines = found->second;
+    }
+    const auto at = std::find(lines.begin(), lines.end(), line);
+    if (at == lines.end()) {
+        lines.push_back(line);
+    } else {
+        lines.erase(at);
+    }
+    debugger_.set_breakpoints(document.path, std::move(lines));
+    ++debug_revision_;
+}
+
+void IdeApp::refresh_debug_markers(Document& document) {
+    document.marker_revision = debug_revision_;
+    TextEditor& editor = document.editor;
+    editor.ClearMarkers();
+    if (const auto found = debugger_.breakpoints().find(document.path);
+        found != debugger_.breakpoints().end()) {
+        for (const int line : found->second) {
+            if (line < 1 || static_cast<std::size_t>(line) > editor.GetLineCount()) continue;
+            editor.AddMarker(static_cast<std::size_t>(line - 1), IM_COL32(230, 80, 80, 255),
+                             IM_COL32(110, 40, 40, 110), "Breakpoint", "");
+        }
+    }
+    if (debugger_.state() == debug::State::Stopped) {
+        if (const auto where = debugger_.location()) {
+            std::error_code ec;
+            if (fs::equivalent(where->first, document.path, ec) && where->second >= 1 &&
+                static_cast<std::size_t>(where->second) <= editor.GetLineCount()) {
+                editor.AddMarker(static_cast<std::size_t>(where->second - 1),
+                                 IM_COL32(240, 200, 60, 255), IM_COL32(110, 95, 20, 130),
+                                 "Execution is stopped here", "");
+            }
+        }
+    }
+}
+
+void IdeApp::draw_variables(std::int64_t reference, int depth) {
+    const std::vector<debug::Variable>* variables = debugger_.variables(reference);
+    if (!variables) {
+        ImGui::TextColored(kDim, "loading...");
+        return;
+    }
+    if (depth > 8) return;
+    for (const debug::Variable& variable : *variables) {
+        ImGui::PushID(&variable);
+        const std::string label = variable.name + " = " + variable.value;
+        if (variable.reference != 0) {
+            const bool open = ImGui::TreeNode(label.c_str());
+            if (!variable.type.empty() && ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", variable.type.c_str());
+            }
+            if (open) {
+                draw_variables(variable.reference, depth + 1);
+                ImGui::TreePop();
+            }
+        } else {
+            ImGui::TextUnformatted(label.c_str());
+            if (!variable.type.empty() && ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", variable.type.c_str());
+            }
+        }
+        ImGui::PopID();
+    }
+}
+
+void IdeApp::draw_debug_tab() {
+    using State = debug::State;
+    const State state = debugger_.state();
+    const bool stopped = state == State::Stopped;
+
+    ImGui::BeginDisabled(!(stopped || (workspace_.has_project() && !workspace_.running() &&
+                                        !debugger_.active())));
+    if (ImGui::SmallButton(stopped ? "Continue" : "Start")) debug_continue_or_start();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(state != State::Running);
+    if (ImGui::SmallButton("Pause")) debugger_.pause();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!stopped);
+    if (ImGui::SmallButton("Step Over")) debugger_.step_over();
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Step Into")) debugger_.step_in();
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Step Out")) debugger_.step_out();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!debugger_.active());
+    if (ImGui::SmallButton("Stop")) {
+        debugger_.stop();
+        ++debug_revision_;
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    const ImVec4 color = state == State::Failed ? kRed : state == State::Stopped ? kYellow : kDim;
+    ImGui::TextColored(color, "%s", debugger_.message().empty() ? "Not debugging" : debugger_.message().c_str());
+    ImGui::Separator();
+
+    if (!ImGui::BeginTable("##debug_columns", 3,
+                           ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV |
+                               ImGuiTableFlags_SizingStretchProp)) {
+        return;
+    }
+    ImGui::TableSetupColumn("Call Stack", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+    ImGui::TableSetupColumn("Variables", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+    ImGui::TableSetupColumn("Output", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+    ImGui::TableHeadersRow();
+    ImGui::TableNextRow();
+
+    ImGui::TableNextColumn();
+    ImGui::BeginChild("##debug_stack", ImVec2(0, 0), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_HorizontalScrollbar);
+    if (!stopped) ImGui::TextColored(kDim, "Not stopped");
+    for (std::size_t i = 0; stopped && i < debugger_.frames().size(); ++i) {
+        const debug::Frame& frame = debugger_.frames()[i];
+        std::string label = frame.name;
+        if (!frame.file.empty()) {
+            label += "  " + utf8(frame.file.filename()) + ":" + std::to_string(frame.line);
+        }
+        ImGui::PushID(static_cast<int>(i));
+        if (ImGui::Selectable(label.c_str(), i == debugger_.selected_frame())) {
+            debugger_.select_frame(i);
+            if (!frame.file.empty()) open_file(frame.file, frame.line);
+            ++debug_revision_;
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+
+    ImGui::TableNextColumn();
+    ImGui::BeginChild("##debug_variables", ImVec2(0, 0), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_HorizontalScrollbar);
+    ImGui::PushFont(fonts_.mono);
+    for (const debug::Scope& scope : debugger_.scopes()) {
+        ImGui::PushID(static_cast<int>(scope.reference));
+        if (ImGui::TreeNodeEx(scope.name.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
+            draw_variables(scope.reference, 0);
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
+    }
+    ImGui::PopFont();
+    ImGui::EndChild();
+
+    ImGui::TableNextColumn();
+    ImGui::BeginChild("##debug_output", ImVec2(0, 0), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_HorizontalScrollbar);
+    ImGui::PushFont(fonts_.mono);
+    const auto& output = debugger_.output();
+    for (const std::string& line : output) ImGui::TextUnformatted(line.c_str());
+    ImGui::PopFont();
+    if (debug_output_seen_ != output.size()) {
+        debug_output_seen_ = output.size();
+        ImGui::SetScrollHereY(1.0f);
+    }
+    ImGui::EndChild();
+    ImGui::EndTable();
+}
+
 // ---- code intelligence ------------------------------------------------------
 
 namespace {
@@ -1543,6 +1796,23 @@ void IdeApp::frame() {
         }
     }
     deliver_completion();
+    if (const auto build = workspace_.take_debug_build()) start_debugging(*build);
+    {
+        const debug::State before = debugger_.state();
+        if (debugger_.poll()) ++debug_revision_;
+        if (before != debug::State::Stopped && debugger_.state() == debug::State::Stopped) {
+            focus_debug_ = true;
+            follow_stop_ = true;
+        }
+        // The call stack arrives a moment after the stop; open its top frame then.
+        if (follow_stop_ && debugger_.state() != debug::State::Stopped) follow_stop_ = false;
+        if (follow_stop_) {
+            if (const auto where = debugger_.location()) {
+                open_file(where->first, where->second);
+                follow_stop_ = false;
+            }
+        }
+    }
 
     handle_shortcuts();
     draw_menu_bar();

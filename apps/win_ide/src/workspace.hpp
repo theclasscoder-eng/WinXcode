@@ -82,7 +82,7 @@ private:
     std::vector<Link> links_;
 };
 
-enum class RunMode { Build, Run };
+enum class RunMode { Build, Run, Debug };
 
 class Workspace {
 public:
@@ -123,6 +123,15 @@ public:
     // <project>/.build/winx/export. Ad-hoc and App Store builds need an App
     // Store Connect API key, not an Apple ID session.
     void start_export(engine::ExportMethod method);
+    // After a RunMode::Debug build is installed: the app to start under the
+    // debugger and the device it is on. Returned once.
+    struct DebugBuild {
+        std::filesystem::path bundle;
+        std::string bundle_id;
+        std::string udid;
+        device::ConnectionPreference connection = device::ConnectionPreference::Any;
+    };
+    std::optional<DebugBuild> take_debug_build();
     // The .ipa written by the last successful export; empty before one.
     const std::filesystem::path& last_export() const noexcept { return last_export_; }
     void stop();
@@ -182,6 +191,9 @@ private:
     int progress_ = -1;
     std::string last_result_;
     std::filesystem::path last_export_;
+    bool debug_requested_ = false;
+    std::optional<DebugBuild> debug_build_;
+    DebugBuild debug_target_;
     bool last_succeeded_ = false;
 
     std::vector<ConsoleLine> build_log_;

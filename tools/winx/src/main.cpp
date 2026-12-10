@@ -133,6 +133,22 @@ int main(int argc, char** argv) {
                     "How to reach the device when it is available both ways")
         ->check(CLI::IsMember({"auto", "usb", "wifi"}));
 
+    CLI::App* debug = app.add_subcommand(
+        "debug", "Build, sign, install and start the app under lldb (iOS 16 and earlier)");
+    add_build_flags(debug);
+    debug->add_option("-u,--udid", build_options.udid,
+                      "Device to debug on (default: the only attached device)");
+    debug->add_option("-c,--connection", build_options.connection,
+                      "How to reach the device when it is available both ways")
+        ->check(CLI::IsMember({"auto", "usb", "wifi"}));
+    debug->add_option("--lldb", build_options.lldb_path, "Path to lldb.exe")->group("Advanced");
+    debug->add_flag("--relay-only", build_options.relay_only,
+                    "Start the app and the relay but do not run lldb; prints how to attach")
+        ->group("Advanced");
+    debug->add_option("--args", build_options.app_arguments, "Arguments for the app")
+        ->expected(-1)
+        ->group("Advanced");
+
     CLI::App* export_ipa = app.add_subcommand(
         "export", "Build, sign for distribution and write an .ipa (needs an API key for ad-hoc and "
                   "App Store)");
@@ -199,6 +215,7 @@ int main(int argc, char** argv) {
         }
         if (extension_add->parsed()) return winx::cli::run_extension_add(extension_options);
         if (setup->parsed()) return winx::cli::run_setup();
+        if (debug->parsed()) return winx::cli::run_debug(build_options);
         if (install->parsed()) return winx::cli::run_install(device_options);
         if (uninstall->parsed()) return winx::cli::run_uninstall(device_options);
         if (apps->parsed()) return winx::cli::run_apps(device_options);

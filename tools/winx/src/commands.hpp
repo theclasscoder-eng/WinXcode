@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "winx/codesign.hpp"
 #include "winx/identity.hpp"
@@ -78,6 +79,10 @@ struct BuildOptions {
     std::string export_method = "ad-hoc";  // development, ad-hoc or app-store
     std::string output;                    // the .ipa to write; a default when empty
     bool debug_configuration = false;      // export builds release unless this is set
+    // winx debug
+    std::string lldb_path;                   // lldb.exe; found next to swift.exe when empty
+    bool relay_only = false;                 // set up the device side, print how to attach, wait
+    std::vector<std::string> app_arguments;  // passed to the app
 };
 
 struct IpaOptions {
@@ -106,6 +111,7 @@ struct SdkOptions {
 int run_build(const BuildOptions& options);
 int run_dev(const BuildOptions& options);
 int run_export(const BuildOptions& options);
+int run_debug(const BuildOptions& options);
 int run_ipa_info(const IpaOptions& options);
 int run_new(const NewOptions& options);
 int run_sdk(const SdkOptions& options);

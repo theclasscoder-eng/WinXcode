@@ -383,9 +383,11 @@ void Workspace::start(RunMode mode) {
 
     engine::PipelineOptions options;
     options.project_dir = project_dir_;
-    options.sign = mode == RunMode::Run;
-    options.install = mode == RunMode::Run;
-    if (mode == RunMode::Run) {
+    const bool on_device = mode != RunMode::Build;
+    options.sign = on_device;
+    options.install = on_device;
+    debug_requested_ = false;
+    if (on_device) {
         if (selected_device_ < 0) {
             append_log(ConsoleLine::Kind::Error, "No device is attached. Connect an iPhone and "
                                                  "unlock it, or use Product > Build.");
@@ -398,9 +400,17 @@ void Workspace::start(RunMode mode) {
         // A phone that is only on Wi-Fi must be asked for by that name.
         options.connection = target.usb ? device::ConnectionPreference::Any
                                         : device::ConnectionPreference::Wifi;
+        if (mode == RunMode::Debug) {
+            debug_requested_ = true;
+            debug_target_ = {{}, {}, options.udid, options.connection};
+        }
     }
 
     launch(std::move(options));
+}
+
+std::optional<Workspace::DebugBuild> Workspace::take_debug_build() {
+    return std::exchange(debug_build_, std::nullopt);
 }
 
 void Workspace::start_export(engine::ExportMethod method) {
@@ -520,6 +530,12 @@ bool Workspace::poll() {
         stage_.clear();
         last_succeeded_ = result->success;
         if (!result->product.empty()) scheme_ = result->product;
+        if (result->success && debug_requested_) {
+            debug_build_ = debug_target_;
+            debug_build_->bundle = result->bundle;
+            debug_build_->bundle_id = result->bundle_id;
+        }
+        debug_requested_ = false;
         if (result->success) {
             if (!result->ipa.empty()) {
                 last_export_ = result->ipa;

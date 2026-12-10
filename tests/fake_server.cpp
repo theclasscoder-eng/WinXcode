@@ -6,9 +6,12 @@
 //   fake_server lsp         a small scripted language server
 //   fake_server lsp-crash   answers initialize, then dies
 //   fake_server lsp-mute    never answers anything
+//   fake_server dap         a small scripted debug adapter (lldb-dap stand-in)
+//   fake_server dap-refuse  answers initialize, then fails the attach request
 //
 // The language server appends one JSON line per message it receives to the
-// file named by WINX_FAKE_LSP_LOG, so tests can see what the client sent.
+// file named by WINX_FAKE_LSP_LOG, so tests can see what the client sent; the
+// debug adapter does the same with WINX_FAKE_DAP_LOG.
 
 #include <cstdio>
 #include <cstdlib>
@@ -206,6 +209,130 @@ int run_lsp(const std::string& mode) {
     return 0;
 }
 
+// ---- debug adapter --------------------------------------------------------
+
+int next_dap_seq = 1;
+
+void dap_send(json message) {
+    message["seq"] = next_dap_seq++;
+    write_message(message);
+}
+
+void dap_respond(const json& request, json body = json::object(), bool success = true,
+                 const std::string& error = {}) {
+    json response = {{"type", "response"},
+                     {"request_seq", request["seq"]},
+                     {"command", request["command"]},
+                     {"success", success},
+                     {"body", std::move(body)}};
+    if (!success) response["message"] = error;
+    dap_send(std::move(response));
+}
+
+void dap_event(const std::string& name, json body = json::object()) {
+    dap_send({{"type", "event"}, {"event", name}, {"body", std::move(body)}});
+}
+
+int run_dap(const std::string& mode) {
+    std::ofstream log;
+    if (const char* path = std::getenv("WINX_FAKE_DAP_LOG")) log.open(path, std::ios::app);
+    json attach_request;  // answered once configuration is done
+    int hits = 0;
+    int line = 0;
+    std::string file;
+
+    std::string body;
+    while (read_message(body)) {
+        json request = json::parse(body, nullptr, false);
+        if (request.is_discarded() || request.value("type", "") != "request") continue;
+        if (log) log << body << '\n' << std::flush;
+        const std::string command = request.value("command", "");
+
+        if (command == "initialize") {
+            dap_respond(request, {{"supportsConfigurationDoneRequest", true}});
+        } else if (command == "attach" || command == "launch") {
+            if (mode == "dap-refuse") {
+                dap_respond(request, {}, false, "could not connect to the remote debugserver");
+                continue;
+            }
+            attach_request = request;
+            dap_event("initialized");
+        } else if (command == "setBreakpoints") {
+            json verified = json::array();
+            const json lines = request["arguments"].value("lines", json::array());
+            for (const json& wanted : lines) {
+                verified.push_back({{"verified", wanted != 999}, {"line", wanted}});
+                if (wanted != 999 && line == 0) {
+                    line = wanted.get<int>();
+                    file = request["arguments"]["source"].value("path", "");
+                }
+            }
+            dap_respond(request, {{"breakpoints", verified}});
+        } else if (command == "configurationDone") {
+            dap_respond(request);
+            if (!attach_request.is_null()) dap_respond(attach_request);
+            dap_event("process", {{"name", "Hello"}, {"systemProcessId", 1234}});
+            // Like a process held at its first instruction.
+            dap_event("stopped", {{"reason", "signal"}, {"threadId", 1}, {"allThreadsStopped", true}});
+        } else if (command == "threads") {
+            dap_respond(request, {{"threads", json::array({{{"id", 1}, {"name", "main"}}})}});
+        } else if (command == "continue") {
+            dap_respond(request, {{"allThreadsContinued", true}});
+            dap_event("continued", {{"threadId", 1}, {"allThreadsContinued", true}});
+            dap_event("output", {{"category", "stdout"}, {"output", "hello from the app\n"}});
+            if (line > 0 && hits == 0) {
+                ++hits;
+                dap_event("stopped", {{"reason", "breakpoint"},
+                                      {"description", "Breakpoint 1.1"},
+                                      {"threadId", 1},
+                                      {"allThreadsStopped", true}});
+            }
+        } else if (command == "next" || command == "stepIn" || command == "stepOut") {
+            dap_respond(request);
+            ++line;
+            dap_event("stopped", {{"reason", "step"}, {"threadId", 1}, {"allThreadsStopped", true}});
+        } else if (command == "pause") {
+            dap_respond(request);
+            dap_event("stopped", {{"reason", "pause"}, {"threadId", 1}, {"allThreadsStopped", true}});
+        } else if (command == "stackTrace") {
+            json frames = json::array();
+            frames.push_back({{"id", 1000},
+                              {"name", "Hello.main()"},
+                              {"source", {{"name", "main.swift"}, {"path", file}}},
+                              {"line", line},
+                              {"column", 5}});
+            frames.push_back({{"id", 1001}, {"name", "start"}, {"line", 0}, {"column", 0}});
+            dap_respond(request, {{"stackFrames", frames}, {"totalFrames", 2}});
+        } else if (command == "scopes") {
+            dap_respond(request, {{"scopes", json::array({{{"name", "Locals"},
+                                                          {"variablesReference", 10},
+                                                          {"expensive", false}}})}});
+        } else if (command == "variables") {
+            const int ref = request["arguments"].value("variablesReference", 0);
+            json variables = json::array();
+            if (ref == 10) {
+                variables.push_back({{"name", "count"}, {"value", "42"}, {"type", "Int"},
+                                     {"variablesReference", 0}});
+                variables.push_back({{"name", "origin"}, {"value", "(x: 1, y: 2)"}, {"type", "Point"},
+                                     {"variablesReference", 11}});
+            } else if (ref == 11) {
+                variables.push_back({{"name", "x"}, {"value", "1"}, {"type", "Int"}, {"variablesReference", 0}});
+                variables.push_back({{"name", "y"}, {"value", "2"}, {"type", "Int"}, {"variablesReference", 0}});
+            }
+            dap_respond(request, {{"variables", variables}});
+        } else if (command == "evaluate") {
+            dap_respond(request, {{"result", "42"}, {"variablesReference", 0}});
+        } else if (command == "disconnect" || command == "terminate") {
+            dap_respond(request);
+            dap_event("terminated");
+            return 0;
+        } else {
+            dap_respond(request, {}, false, "unsupported request " + command);
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -229,5 +356,6 @@ int main(int argc, char** argv) {
     }
     if (mode == "exit") return argc > 2 ? std::atoi(argv[2]) : 0;
     if (mode == "lsp" || mode == "lsp-crash" || mode == "lsp-mute") return run_lsp(mode);
+    if (mode == "dap" || mode == "dap-refuse") return run_dap(mode);
     return 64;
 }

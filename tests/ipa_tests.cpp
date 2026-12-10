@@ -12,6 +12,7 @@
 #include "winx/codesign.hpp"
 #include "winx/extension.hpp"
 #include "winx/files.hpp"
+#include "winx/debug_session.hpp"
 #include "winx/ipa.hpp"
 #include "winx/pipeline.hpp"
 #include "winx/plist.hpp"
@@ -410,4 +411,41 @@ TEST_CASE("an export refuses a profile of the wrong kind", "[ipa][pipeline]") {
     const engine::PipelineResult result = engine::run_pipeline(fixture.options, {});
     CHECK_FALSE(result.success);
     CHECK_THAT(result.error, ContainsSubstring("development profile"));
+}
+
+TEST_CASE("only development-signed builds can be debugged", "[ipa][pipeline][debug]") {
+    ExportFixture fixture;
+    SECTION("a development build") {
+        fixture.options.export_ipa = engine::ExportOptions{engine::ExportMethod::Development, {}};
+        const engine::PipelineResult result = engine::run_pipeline(fixture.options, {});
+        INFO(result.error);
+        REQUIRE(result.success);
+        REQUIRE(fs::is_directory(result.bundle));
+        CHECK(engine::debuggable_problem(result.bundle).empty());
+    }
+    SECTION("an ad-hoc build") {
+        fixture.options.export_ipa = engine::ExportOptions{engine::ExportMethod::AdHoc, {}};
+        const engine::PipelineResult result = engine::run_pipeline(fixture.options, {});
+        INFO(result.error);
+        REQUIRE(result.success);
+        CHECK_THAT(engine::debuggable_problem(result.bundle),
+                   Catch::Matchers::ContainsSubstring("get-task-allow"));
+    }
+    SECTION("no app at all") {
+        CHECK_THAT(engine::debuggable_problem(fixture.dir.path() / "nowhere"),
+                   Catch::Matchers::ContainsSubstring("Info.plist"));
+    }
+}
+
+TEST_CASE("the lldb commands attach through the relay", "[debug]") {
+    debug::AttachPlan plan;
+    plan.port = 51234;
+    plan.program = L"C:\\proj\\.build\\winx\\Hello.app\\Hello";
+    plan.init_commands = {"settings set target.max-string-summary-length 200"};
+    const auto commands = engine::lldb_attach_commands(plan);
+    REQUIRE(commands.size() == 4);
+    CHECK(commands[0] == "platform select remote-ios");
+    CHECK(commands[1] == "settings set target.max-string-summary-length 200");
+    CHECK(commands[2] == "target create \"C:/proj/.build/winx/Hello.app/Hello\"");
+    CHECK(commands[3] == "gdb-remote 127.0.0.1:51234");
 }

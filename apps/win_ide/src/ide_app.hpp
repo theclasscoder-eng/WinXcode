@@ -12,6 +12,8 @@
 #include "TextEditor.h"
 #include "imgui.h"
 #include "code_intelligence.hpp"
+#include "winx/debug_session.hpp"
+#include "winx/debugger.hpp"
 #include "winx/apple_id.hpp"
 #include "workspace.hpp"
 
@@ -55,6 +57,7 @@ private:
         bool swift = false;               // sourcekit-lsp is asked about this file
         bool synced = false;              // the server has been given some text
         std::size_t synced_undo = 0;      // undo index of the text it was last given
+        std::uint64_t marker_revision = 0;  // debug_revision_ the editor markers show
         bool has_word = false;            // the editor has a word under completion...
         int word_line = 0;                // ...on this line,
         int word_start = 0;               // ...starting at this UTF-16 column,
@@ -126,6 +129,14 @@ private:
     void draw_intelligence_status();
     Document* find_document(const std::filesystem::path& path);
 
+    // Debugging.
+    void start_debugging(const Workspace::DebugBuild& build);
+    void toggle_breakpoint(Document& document);
+    void refresh_debug_markers(Document& document);
+    void draw_debug_tab();
+    void draw_variables(std::int64_t reference, int depth);
+    void debug_continue_or_start();
+
     void* window_;
     Fonts fonts_;
     float scale_;
@@ -134,6 +145,11 @@ private:
     std::vector<std::unique_ptr<Document>> documents_;
     Document* active_ = nullptr;
     CodeIntelligence intel_;
+    debug::Debugger debugger_;
+    std::uint64_t debug_revision_ = 1;  // bumped when breakpoints or the stop location change
+    bool focus_debug_ = false;
+    bool follow_stop_ = false;
+    std::size_t debug_output_seen_ = 0;
     std::size_t delivered_serial_ = 0;
     bool layout_built_ = false;
 
