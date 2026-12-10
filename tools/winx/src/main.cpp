@@ -85,6 +85,9 @@ int main(int argc, char** argv) {
     const auto add_device_flags = [&](CLI::App* command) {
         command->add_option("-u,--udid", device_options.udid,
                             "Device to use (default: the only attached device)");
+        command->add_option("-c,--connection", device_options.connection,
+                            "How to reach the device when it is available both ways")
+            ->check(CLI::IsMember({"auto", "usb", "wifi"}));
         command->add_option("--host", device_options.host, "usbmux host")->group("Advanced");
         command->add_option("--port", device_options.port, "usbmux port")->group("Advanced");
     };
@@ -99,6 +102,11 @@ int main(int argc, char** argv) {
     device->require_subcommand(1);
     CLI::App* apps = device->add_subcommand("apps", "List user-installed apps");
     add_device_flags(apps);
+    CLI::App* wifi = device->add_subcommand(
+        "wifi", "Show, or turn on or off, Wi-Fi connections to the device (set over USB)");
+    wifi->add_option("state", device_options.wifi_state, "on or off; omit to show the current state")
+        ->check(CLI::IsMember({"on", "off"}));
+    add_device_flags(wifi);
     CLI::App* log = device->add_subcommand("log", "Stream the device log until Ctrl+C");
     add_device_flags(log);
     CLI::App* devmode = device->add_subcommand("devmode", "Show Developer Mode status");
@@ -121,6 +129,9 @@ int main(int argc, char** argv) {
     add_build_flags(dev);
     dev->add_option("-u,--udid", build_options.udid,
                     "Device to install on (default: the only attached device)");
+    dev->add_option("-c,--connection", build_options.connection,
+                    "How to reach the device when it is available both ways")
+        ->check(CLI::IsMember({"auto", "usb", "wifi"}));
 
     winx::cli::NewOptions new_options;
     CLI::App* create = app.add_subcommand("new", "Create a new SwiftUI project");
@@ -157,6 +168,7 @@ int main(int argc, char** argv) {
         if (apps->parsed()) return winx::cli::run_apps(device_options);
         if (log->parsed()) return winx::cli::run_log(device_options);
         if (devmode->parsed()) return winx::cli::run_devmode(device_options);
+        if (wifi->parsed()) return winx::cli::run_wifi(device_options);
         if (sign->parsed()) return winx::cli::run_sign(sign_options);
         if (devices->parsed()) return winx::cli::run_devices(devices_options);
         if (login->parsed()) return winx::cli::run_auth_login(login_options);

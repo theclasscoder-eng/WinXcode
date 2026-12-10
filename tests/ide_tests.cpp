@@ -216,3 +216,59 @@ TEST_CASE("the workspace builds in the background and reports back", "[ide]") {
         CHECK(seen);
     }
 }
+
+TEST_CASE("a phone seen over USB and Wi-Fi is listed once", "[ide][wifi]") {
+    const auto attach = [](std::uint32_t id, const std::string& udid, bool usb,
+                           const std::string& name = {}) {
+        ide::DeviceList::Change change;
+        change.attached = true;
+        change.device_id = id;
+        change.entry.device_id = id;
+        change.entry.udid = udid;
+        change.entry.usb = usb;
+        change.entry.name = name;
+        return change;
+    };
+    const auto detach = [](std::uint32_t id) {
+        ide::DeviceList::Change change;
+        change.device_id = id;
+        return change;
+    };
+
+    ide::DeviceList list;
+    list.apply(attach(2, "AAAA", true, "Ann's iPhone"));
+    list.apply(attach(7, "AAAA", false));
+    REQUIRE(list.entries().size() == 1);
+    CHECK(list.entries()[0].connection_text() == "USB + Wi-Fi");
+    CHECK(list.entries()[0].device_id == 2);          // the cable is preferred
+    CHECK(list.entries()[0].name == "Ann's iPhone");  // the Wi-Fi attach did not erase it
+
+    SECTION("unplugging leaves the Wi-Fi entry") {
+        list.apply(detach(2));
+        REQUIRE(list.entries().size() == 1);
+        CHECK(list.entries()[0].connection_text() == "Wi-Fi");
+        CHECK(list.entries()[0].device_id == 7);
+        CHECK(list.entries()[0].label() == "Ann's iPhone - Wi-Fi");
+        list.apply(detach(7));
+        CHECK(list.entries().empty());
+    }
+    SECTION("losing Wi-Fi leaves the cable") {
+        list.apply(detach(7));
+        REQUIRE(list.entries().size() == 1);
+        CHECK(list.entries()[0].connection_text() == "USB");
+    }
+    SECTION("a second phone is a second entry, and unknown detaches are ignored") {
+        list.apply(attach(9, "BBBB", true));
+        list.apply(detach(1234));
+        CHECK(list.entries().size() == 2);
+        CHECK(list.find("BBBB") == 1);
+        CHECK(list.find("CCCC") == -1);
+    }
+    SECTION("replugging gives the phone a fresh handle") {
+        list.apply(detach(2));
+        list.apply(attach(11, "AAAA", true));
+        REQUIRE(list.entries().size() == 1);
+        CHECK(list.entries()[0].device_id == 11);
+        CHECK(list.entries()[0].connection_text() == "USB + Wi-Fi");
+    }
+}

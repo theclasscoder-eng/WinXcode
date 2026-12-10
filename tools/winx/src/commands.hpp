@@ -61,6 +61,8 @@ SigningContext load_signing_context();
 struct DeviceOptions {
     std::string target;  // bundle path or bundle identifier, depending on the command
     std::string udid;    // empty: the only attached device
+    std::string connection = "auto";  // auto, usb or wifi
+    std::string wifi_state;           // `device wifi`: on, off, or empty for status
     bool reveal = false;
     std::string host = "127.0.0.1";
     std::uint16_t port = 27015;
@@ -69,6 +71,7 @@ struct DeviceOptions {
 struct BuildOptions {
     std::string project_dir = ".";
     std::string udid;
+    std::string connection = "auto";  // auto, usb or wifi
     std::string swift_path;
     bool release = false;
 };
@@ -94,6 +97,7 @@ int run_install(const DeviceOptions& options);
 int run_uninstall(const DeviceOptions& options);
 int run_apps(const DeviceOptions& options);
 int run_devmode(const DeviceOptions& options);
+int run_wifi(const DeviceOptions& options);
 int run_log(const DeviceOptions& options);
 int run_sign(const SignOptions& options);
 int run_devices(const DevicesOptions& options);

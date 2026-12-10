@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
 #include <array>
@@ -299,6 +300,38 @@ TEST_CASE("Developer Mode status is read and its switch can be revealed", "[devi
     // The reply has been read, so the device has processed the request.
     const std::lock_guard lock(fake.mutex);
     CHECK(fake.developer_mode_revealed);
+}
+
+TEST_CASE("Wi-Fi connections are read, switched and honoured when choosing a transport",
+          "[device][wifi]") {
+    test::FakeDevice fake;
+    device::DeviceConnection connection = device::DeviceConnection::open(fake.endpoint());
+    // A phone that never enabled the setting has no value for it.
+    CHECK_FALSE(device::wifi_connections_enabled(connection));
+    device::set_wifi_connections(connection, true);
+    CHECK(device::wifi_connections_enabled(connection));
+    {
+        const std::lock_guard lock(fake.mutex);
+        CHECK(fake.wifi_connections == true);
+    }
+    device::set_wifi_connections(connection, false);
+    CHECK_FALSE(device::wifi_connections_enabled(connection));
+
+    SECTION("a USB-only phone cannot be opened over Wi-Fi") {
+        CHECK_THROWS_WITH(device::DeviceConnection::open(fake.endpoint(), {},
+                                                         device::ConnectionPreference::Wifi),
+                          Catch::Matchers::ContainsSubstring("winx device wifi on"));
+    }
+    SECTION("a Wi-Fi phone opens by default and is refused when USB is demanded") {
+        {
+            const std::lock_guard lock(fake.mutex);
+            fake.wifi_only = true;
+        }
+        CHECK_NOTHROW(device::DeviceConnection::open(fake.endpoint()));
+        CHECK_THROWS_WITH(device::DeviceConnection::open(fake.endpoint(), {},
+                                                         device::ConnectionPreference::Usb),
+                          Catch::Matchers::ContainsSubstring("only reachable over Wi-Fi"));
+    }
 }
 
 TEST_CASE("the device log is delivered line by line", "[device]") {

@@ -34,8 +34,13 @@ void warn_about_developer_mode(device::DeviceConnection& connection) {
 template <class Action>
 int with_device(const DeviceOptions& options, Action action) {
     try {
+        const auto preference = device::parse_connection_preference(options.connection);
+        if (!preference) {
+            std::cerr << "error: --connection must be auto, usb or wifi\n";
+            return 1;
+        }
         device::DeviceConnection connection = device::DeviceConnection::open(
-            device::UsbmuxEndpoint{options.host, options.port}, options.udid);
+            device::UsbmuxEndpoint{options.host, options.port}, options.udid, *preference);
         return action(connection);
     } catch (const net::SocketError& error) {
         std::cerr << "error: " << error.what() << '\n';
@@ -114,6 +119,35 @@ int run_devmode(const DeviceOptions& options) {
             std::cout << "The switch is now visible under Settings > Privacy & Security > "
                          "Developer Mode. Turning it on restarts the device.\n";
         }
+        return 0;
+    });
+}
+
+int run_wifi(const DeviceOptions& options) {
+    return with_device(options, [&](device::DeviceConnection& connection) {
+        const bool before = device::wifi_connections_enabled(connection);
+        if (options.wifi_state == "on" || options.wifi_state == "off") {
+            const bool want = options.wifi_state == "on";
+            if (before != want) device::set_wifi_connections(connection, want);
+            // Read it back: the device is the authority on whether it took.
+            const bool after = device::wifi_connections_enabled(connection);
+            std::cout << "Wi-Fi connections are " << (after ? "on" : "off") << " for "
+                      << connection.device().udid << ".\n";
+            if (after != want) {
+                std::cerr << "error: the device did not accept the change\n";
+                return 1;
+            }
+            if (want) {
+                std::cout << "Keep the phone unlocked and on the same network as this PC. Apple "
+                             "Devices or iTunes must also have \"Show this iPhone when on "
+                             "Wi-Fi\" ticked, and Bonjour must be installed.\n"
+                             "Then `winx devices` lists it as Wi-Fi, and `--connection wifi` "
+                             "selects it.\n";
+            }
+            return 0;
+        }
+        std::cout << "Wi-Fi connections are " << (before ? "on" : "off") << " for "
+                  << connection.device().udid << ".\n";
         return 0;
     });
 }

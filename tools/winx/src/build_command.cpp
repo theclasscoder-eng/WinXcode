@@ -10,6 +10,7 @@
 #include "winx/project.hpp"
 #include "winx/sdk.hpp"
 #include "winx/swiftpm.hpp"
+#include "winx/usbmux.hpp"
 #include "winx/text.hpp"
 
 namespace winx::cli {
@@ -35,6 +36,8 @@ int run_pipeline_command(const BuildOptions& options, bool sign, bool install) {
     engine::PipelineOptions pipeline;
     pipeline.project_dir = std::filesystem::absolute(to_wide(options.project_dir));
     pipeline.udid = options.udid;
+    pipeline.connection =
+        device::parse_connection_preference(options.connection).value_or(device::ConnectionPreference::Any);
     pipeline.release = options.release;
     pipeline.sign = sign;
     pipeline.install = install;

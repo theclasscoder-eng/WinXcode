@@ -56,6 +56,10 @@ std::optional<UsbmuxDevice> parse_device(const plist::Value& entry) {
         device.connection = ConnectionType::Usb;
     } else if (connection == "Network") {
         device.connection = ConnectionType::Network;
+        if (const plist::Data* address = properties->data_at("NetworkAddress")) {
+            device.network_address = parse_network_address(address->bytes);
+        }
+        device.service_name = properties->string_at("EscapedFullServiceName").value_or("");
     }
     return device;
 }
@@ -220,6 +224,94 @@ void UsbmuxListener::stop() {
         thread_.join();
     }
     running_ = false;
+}
+
+std::string_view to_string(ConnectionPreference preference) {
+    switch (preference) {
+        case ConnectionPreference::Usb: return "usb";
+        case ConnectionPreference::Wifi: return "wifi";
+        default: return "auto";
+    }
+}
+
+std::optional<ConnectionPreference> parse_connection_preference(std::string_view text) {
+    if (text == "auto" || text == "any") return ConnectionPreference::Any;
+    if (text == "usb") return ConnectionPreference::Usb;
+    if (text == "wifi" || text == "wi-fi" || text == "network") return ConnectionPreference::Wifi;
+    return std::nullopt;
+}
+
+std::string parse_network_address(std::span<const std::uint8_t> sockaddr) {
+    constexpr std::uint8_t kInet = 2;     // AF_INET on BSD
+    constexpr std::uint8_t kInet6 = 30;   // AF_INET6 on BSD (macOS, iOS)
+    if (sockaddr.size() >= 8 && sockaddr[1] == kInet) {
+        return std::format("{}.{}.{}.{}", sockaddr[4], sockaddr[5], sockaddr[6], sockaddr[7]);
+    }
+    if (sockaddr.size() >= 24 && sockaddr[1] == kInet6) {
+        // Eight groups, no zero compression: enough to identify the interface.
+        std::string text;
+        for (int group = 0; group < 8; ++group) {
+            if (group > 0) text += ':';
+            const unsigned value = (static_cast<unsigned>(sockaddr[8 + group * 2]) << 8) |
+                                   sockaddr[8 + group * 2 + 1];
+            text += std::format("{:x}", value);
+        }
+        return text;
+    }
+    return {};
+}
+
+const UsbmuxDevice* choose_device(const std::vector<UsbmuxDevice>& devices, std::string_view udid,
+                                  ConnectionPreference preference, std::string& error) {
+    error.clear();
+    if (devices.empty()) {
+        error = "no device is attached";
+        return nullptr;
+    }
+    const auto allowed = [&](const UsbmuxDevice& candidate) {
+        switch (preference) {
+            case ConnectionPreference::Usb: return candidate.connection != ConnectionType::Network;
+            case ConnectionPreference::Wifi: return candidate.connection == ConnectionType::Network;
+            default: return true;
+        }
+    };
+
+    const UsbmuxDevice* chosen = nullptr;
+    bool other_transport_exists = false;
+    for (const UsbmuxDevice& candidate : devices) {
+        if (!udid.empty() && candidate.udid != udid) continue;
+        if (!allowed(candidate)) {
+            other_transport_exists = true;
+            continue;
+        }
+        if (chosen && chosen->udid != candidate.udid) {
+            error = "several devices are attached; choose one with --udid";
+            return nullptr;
+        }
+        // The same phone can appear once per transport; prefer USB.
+        if (!chosen || (chosen->connection == ConnectionType::Network &&
+                        candidate.connection != ConnectionType::Network)) {
+            chosen = &candidate;
+        }
+    }
+    if (chosen) return chosen;
+
+    if (preference == ConnectionPreference::Wifi && other_transport_exists) {
+        error = std::format(
+            "{} is attached by USB but not reachable over Wi-Fi. Enable it once with "
+            "`winx device wifi on`, and tick \"Show this iPhone when on Wi-Fi\" in Apple Devices "
+            "or iTunes",
+            udid.empty() ? "the device" : std::string(udid));
+    } else if (preference == ConnectionPreference::Usb && other_transport_exists) {
+        error = std::format("{} is only reachable over Wi-Fi; connect it with a cable or drop "
+                            "--connection usb",
+                            udid.empty() ? "the device" : std::string(udid));
+    } else if (udid.empty()) {
+        error = "no device is attached";
+    } else {
+        error = std::format("device {} is not attached", udid);
+    }
+    return nullptr;
 }
 
 std::string_view to_string(ConnectionType type) {

@@ -46,24 +46,20 @@ plist::Value merge_entitlements(const plist::Value& from_profile, const plist::V
 
 }  // namespace
 
-TargetDevice resolve_attached_device(const std::string& udid) {
+TargetDevice resolve_attached_device(const std::string& udid,
+                                     device::ConnectionPreference connection) {
     const device::UsbmuxEndpoint endpoint;
     const std::vector<device::UsbmuxDevice> devices = device::UsbmuxClient(endpoint).list_devices();
-    if (devices.empty()) throw device::LockdownError("no device is attached");
-
-    const device::UsbmuxDevice* chosen = nullptr;
-    for (const device::UsbmuxDevice& candidate : devices) {
-        if (udid.empty() || candidate.udid == udid) {
-            if (chosen && chosen->udid != candidate.udid) {
-                throw device::LockdownError("several devices are attached; choose one");
-            }
-            if (!chosen || candidate.connection == device::ConnectionType::Usb) chosen = &candidate;
-        }
-    }
-    if (!chosen) throw device::LockdownError(std::format("device {} is not attached", udid));
+    std::string problem;
+    const device::UsbmuxDevice* chosen = device::choose_device(devices, udid, connection, problem);
+    if (!chosen) throw device::LockdownError(problem);
 
     TargetDevice target;
     target.udid = chosen->udid;
+    // Install over the transport that was picked, not whichever is first.
+    target.connection = chosen->connection == device::ConnectionType::Network
+                            ? device::ConnectionPreference::Wifi
+                            : device::ConnectionPreference::Usb;
     try {
         target.name = device::query_device_info(endpoint, chosen->device_id).name;
     } catch (const std::exception&) {
@@ -107,7 +103,7 @@ SigningMaterial provision_with_stored_sign_in(const std::string& bundle_id,
 
 void install_on_device(const fs::path& bundle, const TargetDevice& target,
                        const std::function<void(const std::string&, int)>& progress) {
-    device::DeviceConnection connection = device::DeviceConnection::open({}, target.udid);
+    device::DeviceConnection connection = device::DeviceConnection::open({}, target.udid, target.connection);
     device::install_app(connection, bundle, progress);
 }
 
@@ -192,7 +188,7 @@ PipelineResult run_pipeline(const PipelineOptions& options, const EventSink& sin
 
         emit(sink, Event::Kind::Stage, "Provisioning");
         const TargetDevice target = options.resolve_device ? options.resolve_device(options.udid)
-                                                           : resolve_attached_device(options.udid);
+                                                           : resolve_attached_device(options.udid, options.connection);
         const auto log = [&](const std::string& line) { emit(sink, Event::Kind::Log, line); };
         SigningMaterial material =
             options.provision ? options.provision(bundled.bundle_id, target, log)

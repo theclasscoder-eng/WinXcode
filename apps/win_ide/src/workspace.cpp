@@ -52,11 +52,7 @@ void scan_into(FileNode& node, int depth) {
     });
 }
 
-struct DeviceChange {
-    bool attached = false;
-    std::uint32_t device_id = 0;
-    DeviceEntry entry;
-};
+using DeviceChange = DeviceList::Change;
 
 }  // namespace
 
@@ -76,8 +72,80 @@ std::string DeviceEntry::label() const {
     return text;
 }
 
+std::string DeviceEntry::connection_text() const {
+    if (usb && wifi) return "USB + Wi-Fi";
+    return usb ? "USB" : "Wi-Fi";
+}
+
+int DeviceList::find(const std::string& udid) const {
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+        if (entries_[i].udid == udid) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+void DeviceList::clear() {
+    entries_.clear();
+    links_.clear();
+}
+
+void DeviceList::refresh(const std::string& udid) {
+    const int index = find(udid);
+    bool any_usb = false;
+    bool any_wifi = false;
+    for (const Link& link : links_) {
+        if (link.udid == udid) (link.usb ? any_usb : any_wifi) = true;
+    }
+    if (!any_usb && !any_wifi) {
+        if (index >= 0) entries_.erase(entries_.begin() + index);
+        return;
+    }
+    DeviceEntry& entry = entries_[static_cast<std::size_t>(index)];
+    entry.usb = any_usb;
+    entry.wifi = any_wifi;
+    // Talk to the phone over the cable when there is one.
+    for (const Link& link : links_) {
+        if (link.udid == udid && link.usb == any_usb) {
+            entry.device_id = link.device_id;
+            break;
+        }
+    }
+}
+
+void DeviceList::apply(const Change& change) {
+    if (change.attached) {
+        const std::string& udid = change.entry.udid;
+        std::erase_if(links_, [&](const Link& link) { return link.device_id == change.device_id; });
+        links_.push_back({change.device_id, udid, change.entry.usb});
+        const int index = find(udid);
+        if (index < 0) {
+            entries_.push_back(change.entry);
+        } else {
+            // Keep what is already known; fill in what this attach adds.
+            DeviceEntry& entry = entries_[static_cast<std::size_t>(index)];
+            if (!change.entry.name.empty()) entry.name = change.entry.name;
+            if (!change.entry.os_version.empty()) entry.os_version = change.entry.os_version;
+        }
+        refresh(udid);
+        return;
+    }
+    const auto link = std::find_if(links_.begin(), links_.end(), [&](const Link& candidate) {
+        return candidate.device_id == change.device_id;
+    });
+    if (link == links_.end()) return;
+    const std::string udid = link->udid;
+    links_.erase(link);
+    refresh(udid);
+}
+
+struct WifiOutcome {
+    Workspace::WifiState state = Workspace::WifiState::Unknown;
+    std::string message;
+};
+
 struct Workspace::Shared {
     std::mutex mutex;
+    std::optional<WifiOutcome> wifi;
     std::vector<engine::Event> events;
     std::optional<engine::PipelineResult> result;
     std::vector<DeviceChange> device_changes;
@@ -99,6 +167,7 @@ Workspace::~Workspace() {
     device_log_thread_.request_stop();
     watcher_thread_.request_stop();
     prerequisites_thread_.request_stop();
+    wifi_thread_.request_stop();
     listener_.reset();
 }
 
@@ -183,6 +252,7 @@ void Workspace::ensure_listener() {
 
     // Whatever the old connection knew about is gone with it.
     listener_.reset();
+    device_list_.clear();
     devices_.clear();
     selected_device_ = -1;
     try {
@@ -232,6 +302,45 @@ void Workspace::select_device(int index) {
 
 void Workspace::set_device_log_enabled(bool enabled) { device_log_wanted_ = enabled; }
 
+void Workspace::query_wifi(const std::string& udid) {
+    wifi_busy_ = true;
+    wifi_thread_ = std::jthread([shared = shared_, udid](std::stop_token) {
+        WifiOutcome outcome;
+        try {
+            device::DeviceConnection connection =
+                device::DeviceConnection::open({}, udid, device::ConnectionPreference::Usb);
+            outcome.state = device::wifi_connections_enabled(connection) ? Workspace::WifiState::On
+                                                                         : Workspace::WifiState::Off;
+        } catch (const std::exception&) {
+            // Unpaired or locked: the state simply stays unknown.
+        }
+        const std::lock_guard lock(shared->mutex);
+        shared->wifi = std::move(outcome);
+    });
+}
+
+void Workspace::set_wifi_enabled(bool enabled) {
+    if (wifi_busy_ || selected_device_ < 0) return;
+    const std::string udid = devices_[static_cast<std::size_t>(selected_device_)].udid;
+    wifi_busy_ = true;
+    wifi_message_ = enabled ? "Turning on Wi-Fi connections..." : "Turning off Wi-Fi connections...";
+    wifi_thread_ = std::jthread([shared = shared_, udid, enabled](std::stop_token) {
+        WifiOutcome outcome;
+        try {
+            device::DeviceConnection connection =
+                device::DeviceConnection::open({}, udid, device::ConnectionPreference::Usb);
+            device::set_wifi_connections(connection, enabled);
+            const bool now = device::wifi_connections_enabled(connection);
+            outcome.state = now ? Workspace::WifiState::On : Workspace::WifiState::Off;
+            outcome.message = now == enabled ? std::string{} : "The device did not accept the change.";
+        } catch (const std::exception& error) {
+            outcome.message = error.what();
+        }
+        const std::lock_guard lock(shared->mutex);
+        shared->wifi = std::move(outcome);
+    });
+}
+
 void Workspace::refresh_prerequisites() {
     prerequisites_thread_ = std::jthread([shared = shared_](std::stop_token) {
         std::vector<engine::Prerequisite> found = engine::check_prerequisites();
@@ -257,7 +366,11 @@ void Workspace::start(RunMode mode) {
             last_succeeded_ = false;
             return;
         }
-        options.udid = devices_[static_cast<std::size_t>(selected_device_)].udid;
+        const DeviceEntry& target = devices_[static_cast<std::size_t>(selected_device_)];
+        options.udid = target.udid;
+        // A phone that is only on Wi-Fi must be asked for by that name.
+        options.connection = target.usb ? device::ConnectionPreference::Any
+                                        : device::ConnectionPreference::Wifi;
     }
 
     running_ = true;
@@ -289,8 +402,10 @@ bool Workspace::poll() {
     std::vector<std::string> log_lines;
     std::string listener_error;
     bool log_ended = false;
+    std::optional<WifiOutcome> wifi;
     {
         const std::lock_guard lock(shared_->mutex);
+        wifi.swap(shared_->wifi);
         events.swap(shared_->events);
         result.swap(shared_->result);
         device_changes.swap(shared_->device_changes);
@@ -302,7 +417,13 @@ bool Workspace::poll() {
             shared_->prerequisites.reset();
         }
     }
-    bool changed = !events.empty() || result || !device_changes.empty() || !log_lines.empty();
+    bool changed = !events.empty() || result || !device_changes.empty() || !log_lines.empty() ||
+                   wifi.has_value();
+    if (wifi) {
+        wifi_busy_ = false;
+        if (wifi->state != WifiState::Unknown) wifi_state_ = wifi->state;
+        wifi_message_ = wifi->message;
+    }
 
     for (engine::Event& event : events) {
         switch (event.kind) {
@@ -351,27 +472,30 @@ bool Workspace::poll() {
         }
     }
 
-    for (DeviceChange& change : device_changes) {
-        const auto existing = std::find_if(devices_.begin(), devices_.end(), [&](const auto& d) {
-            return d.device_id == change.device_id;
-        });
-        if (change.attached) {
-            if (existing != devices_.end()) {
-                *existing = std::move(change.entry);
-            } else {
-                devices_.push_back(std::move(change.entry));
-            }
-        } else if (existing != devices_.end()) {
-            const int index = static_cast<int>(existing - devices_.begin());
-            devices_.erase(existing);
-            if (selected_device_ == index) {
-                selected_device_ = -1;
-            } else if (selected_device_ > index) {
-                --selected_device_;
-            }
-        }
+    if (!device_changes.empty()) {
+        // Keep the same phone selected as the list reshuffles under it.
+        const std::string selected_udid =
+            selected_device_ >= 0 ? devices_[static_cast<std::size_t>(selected_device_)].udid
+                                  : std::string{};
+        for (const DeviceChange& change : device_changes) device_list_.apply(change);
+        devices_ = device_list_.entries();
+        selected_device_ = selected_udid.empty() ? -1 : device_list_.find(selected_udid);
     }
     if (selected_device_ < 0 && !devices_.empty()) selected_device_ = 0;
+    {
+        // The Wi-Fi switch belongs to one phone; forget it when another is chosen.
+        const std::string current =
+            selected_device_ >= 0 ? devices_[static_cast<std::size_t>(selected_device_)].udid
+                                  : std::string{};
+        if (current != wifi_udid_ && !wifi_busy_) {
+            wifi_udid_ = current;
+            wifi_state_ = WifiState::Unknown;
+            wifi_message_.clear();
+            const bool usb = selected_device_ >= 0 &&
+                             devices_[static_cast<std::size_t>(selected_device_)].usb;
+            if (usb) query_wifi(current);
+        }
+    }
     if (!listener_error.empty()) {
         device_status_ = "Lost contact with Apple Mobile Device Service";
         changed = true;

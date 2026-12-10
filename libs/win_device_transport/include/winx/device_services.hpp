@@ -127,6 +127,16 @@ std::optional<bool> developer_mode_enabled(DeviceConnection& device);
 // Makes the Developer Mode switch appear in Settings > Privacy & Security.
 void reveal_developer_mode(DeviceConnection& device);
 
+// ---- Wi-Fi ----------------------------------------------------------------
+
+// lockdownd domain and key that make the phone answer on the network. The
+// switch is stored on the device, so it is set once over USB.
+inline constexpr const char* kWirelessLockdownDomain = "com.apple.mobile.wireless_lockdown";
+inline constexpr const char* kEnableWifiConnectionsKey = "EnableWifiConnections";
+
+bool wifi_connections_enabled(DeviceConnection& device);
+void set_wifi_connections(DeviceConnection& device, bool enabled);
+
 // ---- Device log -----------------------------------------------------------
 
 class SyslogStream {

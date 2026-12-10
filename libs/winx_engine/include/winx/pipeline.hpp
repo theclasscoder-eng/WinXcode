@@ -11,6 +11,7 @@
 #include "winx/codesign.hpp"
 #include "winx/plist.hpp"
 #include "winx/swiftpm.hpp"
+#include "winx/usbmux.hpp"
 
 // The whole "Run" action: build -> bundle -> provision -> sign -> install.
 // The CLI's `winx dev` and the IDE's Run button both call run_pipeline and
@@ -35,6 +36,8 @@ using EventSink = std::function<void(const Event&)>;
 struct TargetDevice {
     std::string udid;
     std::string name;
+    // How the install reaches it: the transport resolve_attached_device chose.
+    device::ConnectionPreference connection = device::ConnectionPreference::Any;
 };
 
 // Everything the signer needs for one app on one device.
@@ -49,6 +52,7 @@ struct SigningMaterial {
 struct PipelineOptions {
     std::filesystem::path project_dir;
     std::string udid;  // empty: the only attached device
+    device::ConnectionPreference connection = device::ConnectionPreference::Any;
     bool release = false;
     // Stop after the named step: building always happens, signing and
     // installing can be left out.
@@ -83,7 +87,9 @@ struct PipelineResult {
 PipelineResult run_pipeline(const PipelineOptions& options, const EventSink& sink);
 
 // The default seams.
-TargetDevice resolve_attached_device(const std::string& udid);
+TargetDevice resolve_attached_device(const std::string& udid,
+                                     device::ConnectionPreference connection =
+                                         device::ConnectionPreference::Any);
 SigningMaterial provision_with_stored_sign_in(const std::string& bundle_id,
                                               const TargetDevice& device,
                                               const std::function<void(const std::string&)>& log);

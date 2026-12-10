@@ -4,6 +4,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -44,6 +45,10 @@ public:
     bool locked = false;
     bool developer_mode = true;
     bool developer_mode_revealed = false;
+    // List the phone as reachable over Wi-Fi only.
+    bool wifi_only = false;
+    // Unset until something writes it, as on a phone that never enabled Wi-Fi.
+    std::optional<bool> wifi_connections;
     std::string install_error;
     std::vector<std::string> syslog_lines = {"first line", "second line"};
     std::set<std::string> directories;

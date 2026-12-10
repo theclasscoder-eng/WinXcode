@@ -33,6 +33,10 @@ struct UsbmuxDevice {
     ConnectionType connection = ConnectionType::Unknown;
     std::uint32_t product_id = 0;
     std::uint32_t location_id = 0;
+    // Wi-Fi devices only: the address usbmux reaches it at, e.g. "192.168.1.20",
+    // and its Bonjour service name. Empty when the service did not say.
+    std::string network_address;
+    std::string service_name;
 };
 
 struct DeviceEvent {
@@ -42,6 +46,25 @@ struct DeviceEvent {
     // Set for Attached only.
     std::optional<UsbmuxDevice> device;
 };
+
+// Which transport to use when a device is reachable more than one way.
+enum class ConnectionPreference { Any, Usb, Wifi };
+
+std::string_view to_string(ConnectionPreference preference);
+std::optional<ConnectionPreference> parse_connection_preference(std::string_view text);
+
+// Decodes the sockaddr blob usbmux attaches to a Wi-Fi device (BSD layout:
+// family at byte 1, IPv4 address at byte 4, IPv6 address at byte 8). Returns
+// an empty string for anything it does not recognise.
+std::string parse_network_address(std::span<const std::uint8_t> sockaddr);
+
+// Picks the device a command should act on from usbmux's list: the one with
+// `udid`, or the only one when `udid` is empty. The same phone is listed once
+// per transport; with Any, USB wins. On failure returns nullptr and sets
+// `error` to what the user should be told.
+const UsbmuxDevice* choose_device(const std::vector<UsbmuxDevice>& devices,
+                                  std::string_view udid, ConnectionPreference preference,
+                                  std::string& error);
 
 class UsbmuxError : public std::runtime_error {
 public:

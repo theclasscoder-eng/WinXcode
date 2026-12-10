@@ -384,6 +384,21 @@ void reveal_developer_mode(DeviceConnection& device) {
     }
 }
 
+bool wifi_connections_enabled(DeviceConnection& device) {
+    try {
+        const plist::Value value =
+            device.get_value(kEnableWifiConnectionsKey, kWirelessLockdownDomain);
+        if (const auto* flag = value.get_if<bool>()) return *flag;
+    } catch (const LockdownError&) {
+        // The key is absent until it has been set once.
+    }
+    return false;
+}
+
+void set_wifi_connections(DeviceConnection& device, bool enabled) {
+    device.set_value(kEnableWifiConnectionsKey, plist::Value(enabled), kWirelessLockdownDomain);
+}
+
 SyslogStream::SyslogStream(std::unique_ptr<net::Stream> stream) : stream_(std::move(stream)) {}
 
 SyslogStream SyslogStream::open(DeviceConnection& device) {

@@ -447,7 +447,7 @@ void IdeApp::draw_toolbar(const ImGuiViewport* viewport, float height) {
         ImGui::SetNextItemWidth(280 * scale_);
         if (ImGui::BeginCombo("##device", preview.c_str())) {
             if (devices.empty()) {
-                ImGui::TextDisabled("Connect an iPhone with a USB cable and unlock it.");
+                ImGui::TextDisabled("Connect an iPhone with a USB cable (or over Wi-Fi) and unlock it.");
             }
             for (int i = 0; i < static_cast<int>(devices.size()); ++i) {
                 const DeviceEntry& entry = devices[static_cast<std::size_t>(i)];
@@ -696,13 +696,37 @@ void IdeApp::draw_inspector() {
             labelled("Name", entry.name);
             labelled("iOS", entry.os_version);
             labelled("UDID", entry.udid);
-            labelled("Connection", entry.usb ? "USB" : "Wi-Fi");
+            labelled("Connection", entry.connection_text());
             bool paired = false;
             try {
                 paired = device::load_pair_record(entry.udid).has_value();
             } catch (const std::exception&) {
             }
             labelled("Trusts this PC", paired ? "yes" : "no - unlock it and tap Trust");
+
+            // Wi-Fi connections are a setting on the phone, changed over USB.
+            const Workspace::WifiState wifi = workspace_.wifi_state();
+            labelled("Wi-Fi access", wifi == Workspace::WifiState::On    ? "on"
+                                     : wifi == Workspace::WifiState::Off ? "off"
+                                     : entry.usb                         ? "checking..."
+                                                                         : "set over USB");
+            const bool can_toggle = entry.usb && paired && !workspace_.wifi_busy() &&
+                                    wifi != Workspace::WifiState::Unknown;
+            ImGui::BeginDisabled(!can_toggle);
+            if (wifi == Workspace::WifiState::On) {
+                if (ImGui::SmallButton("Turn off Wi-Fi connections")) workspace_.set_wifi_enabled(false);
+            } else if (ImGui::SmallButton("Turn on Wi-Fi connections")) {
+                workspace_.set_wifi_enabled(true);
+            }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("Lets this PC reach the phone without a cable. Needs the phone "
+                                  "on the same network and \"Show this iPhone when on Wi-Fi\" "
+                                  "ticked in Apple Devices or iTunes.");
+            }
+            if (!workspace_.wifi_message().empty()) {
+                ImGui::TextColored(kYellow, "%s", workspace_.wifi_message().c_str());
+            }
         }
 
         ImGui::SeparatorText("Environment");
