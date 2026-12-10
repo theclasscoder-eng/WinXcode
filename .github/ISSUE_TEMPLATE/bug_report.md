@@ -43,14 +43,15 @@ Apple IDs, passwords, device UDIDs and pairing records.
 
 | Item | Value |
 |---|---|
-| WinXcode version / commit | <!-- e.g. 0.1.0 or a1b2c3d --> |
-| Component | <!-- winx CLI / winxcode IDE / ld64 shim --> |
+| WinXcode version / commit | <!-- `winx --version`, e.g. 0.2.0, or a commit like a1b2c3d --> |
+| Component | <!-- winx CLI / winxcode IDE / ld64 shim / debugger / code completion / installer --> |
 | Windows version | <!-- e.g. Windows 11 23H2 x64 --> |
 | Visual Studio / MSVC version | |
 | Swift for Windows version | <!-- swift --version --> |
 | Xcode.xip version used for the SDK | |
 | Sign-in mode | <!-- API key / Apple ID --> |
-| iPhone model and iOS version | |
+| iPhone model and iOS version | <!-- debugging works on iOS 16 and earlier only --> |
+| Connection | <!-- USB / Wi-Fi --> |
 | Apple Devices or iTunes version | |
 
 <details>

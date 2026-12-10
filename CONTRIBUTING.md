@@ -9,7 +9,7 @@ Issues labelled [`good first issue`](https://github.com/theclasscoder-eng/WinXco
 are small and well scoped, and each one says which files to change. To claim one, comment on the
 issue so nobody else starts the same work. If you get stuck, ask on the issue.
 
-Other useful labels: `help wanted`, `bug`, `enhancement`, `docs`, `device-transport`, `codesign`, `auth`, `ide`.
+Other useful labels: `help wanted`, `bug`, `enhancement`, `docs`, `device-transport`, `codesign`, `auth`, `ide`, `debugger`, `lsp`, `packaging`.
 
 ## Reporting bugs
 
