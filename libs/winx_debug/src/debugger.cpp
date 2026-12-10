@@ -1,3 +1,7 @@
+#include <string>
+#include <vector>
+#include <memory>
+#include <map>
 #include "winx/debugger.hpp"
 
 #include <algorithm>

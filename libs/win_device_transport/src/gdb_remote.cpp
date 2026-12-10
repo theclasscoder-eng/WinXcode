@@ -1,3 +1,5 @@
+#include <span>
+#include <cstdint>
 #include "winx/gdb_remote.hpp"
 
 #include <cctype>

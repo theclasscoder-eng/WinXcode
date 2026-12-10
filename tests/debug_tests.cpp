@@ -4,6 +4,12 @@
 #include <atomic>
 #include <thread>
 
+#include <functional>
+#include <mutex>
+#include <memory>
+#include <string>
+#include <vector>
+#include <span>
 #include "memory_stream.hpp"
 #include "winx/debug_services.hpp"
 #include "winx/device_services.hpp"

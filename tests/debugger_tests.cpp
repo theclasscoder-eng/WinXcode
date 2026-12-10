@@ -7,6 +7,11 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <memory>
+#include <string>
+#include <vector>
+#include <stdexcept>
 #include "build_support.hpp"
 #include "support.hpp"
 #include "winx/debugger.hpp"

@@ -1,3 +1,6 @@
+#include <optional>
+#include <vector>
+#include <string>
 #include "ide_app.hpp"
 
 #include <windows.h>

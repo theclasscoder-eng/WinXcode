@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <memory>
 #include "winx/debug_services.hpp"
 
 #include <array>
