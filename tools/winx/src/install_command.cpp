@@ -7,6 +7,7 @@
 #include <iostream>
 
 #include "winx/codesign.hpp"
+#include "winx/debug_services.hpp"
 #include "winx/device_services.hpp"
 #include "winx/ipa.hpp"
 #include "winx/lockdown.hpp"
@@ -160,6 +161,39 @@ int run_devmode(const DeviceOptions& options) {
             device::reveal_developer_mode(connection);
             std::cout << "The switch is now visible under Settings > Privacy & Security > "
                          "Developer Mode. Turning it on restarts the device.\n";
+        }
+        return 0;
+    });
+}
+
+int run_tunnel(const DeviceOptions& options) {
+    return with_device(options, [&](device::DeviceConnection& connection) {
+        const int major = device::ios_major_version(connection);
+        if (major > 0 && major < 17) {
+            std::cout << "This device runs iOS " << major
+                      << ", which has no CoreDevice tunnel: its debugserver is a lockdown service.\n";
+            return 0;
+        }
+        device::RemoteDeviceSession session = device::open_remote_session(connection);
+        const device::TunnelParameters& params = session.tunnel->parameters();
+        std::cout << std::format("Tunnel is up: device {}, this PC {}, MTU {}, discovery port {}\n",
+                                 device::tunnel::format_ipv6(params.server_address),
+                                 device::tunnel::format_ipv6(params.client_address), params.mtu,
+                                 params.rsd_port);
+        const device::RsdInfo& info = session.info;
+        std::cout << std::format("Device: {} {}  iOS {} ({})\n", info.udid, info.product_type,
+                                 info.os_version, info.build_version);
+        std::cout << std::format("{} services:\n", info.services.size());
+        for (const auto& [name, service] : info.services) {
+            std::cout << std::format("  {:5}  {}\n", service.port, name);
+        }
+        if (info.find(device::kDebugProxyService)) {
+            std::cout << "The debugging service is available.\n";
+        } else {
+            std::cout << std::format(
+                "The debugging service ({}) is not offered: mount the developer disk image and "
+                "turn on Developer Mode.\n",
+                device::kDebugProxyService);
         }
         return 0;
     });

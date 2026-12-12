@@ -23,6 +23,7 @@ add_executable(winx_tests
     pair_record_tests.cpp
     plist_tests.cpp
     support.cpp
+    tunnel_tests.cpp
     usbmux_tests.cpp)
 
 target_link_libraries(winx_tests PRIVATE
@@ -31,6 +32,7 @@ target_link_libraries(winx_tests PRIVATE
     winx::debug
     win_ide_core
     Catch2::Catch2WithMain
+    nlohmann_json::nlohmann_json
     miniz liblzma
     crypt32 ncrypt)
 target_include_directories(winx_tests SYSTEM PRIVATE "${xz_SOURCE_DIR}/src/liblzma/api")

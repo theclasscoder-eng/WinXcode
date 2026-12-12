@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "fake_core_device.hpp"
 #include "support.hpp"
 #include "winx/identity.hpp"
 #include "winx/pair_record.hpp"
@@ -60,6 +61,9 @@ public:
     // Client certificates seen on TLS connections.
     std::vector<crypto::Bytes> client_certificates;
     std::vector<std::string> errors;
+    // The iOS 17+ side: what the CoreDeviceProxy service connects to. Its
+    // settings must be changed before a client connects.
+    FakeCoreDevice core_device;
 
 private:
     void accept_loop();

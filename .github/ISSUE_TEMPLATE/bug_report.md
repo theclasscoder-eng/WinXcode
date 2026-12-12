@@ -50,7 +50,7 @@ Apple IDs, passwords, device UDIDs and pairing records.
 | Swift for Windows version | <!-- swift --version --> |
 | Xcode.xip version used for the SDK | |
 | Sign-in mode | <!-- API key / Apple ID --> |
-| iPhone model and iOS version | <!-- debugging works on iOS 16 and earlier only --> |
+| iPhone model and iOS version | <!-- for debugging on iOS 17+, also attach the output of `winx device tunnel` --> |
 | Connection | <!-- USB / Wi-Fi --> |
 | Apple Devices or iTunes version | |
 

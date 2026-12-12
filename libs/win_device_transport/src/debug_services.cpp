@@ -2,6 +2,7 @@
 #include <memory>
 #include "winx/debug_services.hpp"
 
+#include <algorithm>
 #include <array>
 #include <mutex>
 #include <optional>
@@ -32,18 +33,97 @@ int ios_major_version(DeviceConnection& device) {
     return 0;
 }
 
+namespace {
+
+// A debugserver stream that keeps the tunnel (and the discovery connection that
+// went with it) alive: destroyed in the opposite order they were opened.
+class TunnelledDebugServer final : public net::Stream {
+public:
+    TunnelledDebugServer(RemoteDeviceSession session, std::unique_ptr<net::Stream> stream)
+        : session_(std::move(session)), stream_(std::move(stream)) {}
+    ~TunnelledDebugServer() override {
+        stream_.reset();
+        session_.discovery.reset();
+        session_.tunnel.reset();
+    }
+
+    void send_all(std::span<const std::uint8_t> data) override { stream_->send_all(data); }
+    std::size_t recv_some(std::span<std::uint8_t> out) override { return stream_->recv_some(out); }
+    bool wait_readable(std::chrono::milliseconds timeout) override {
+        return stream_->wait_readable(timeout);
+    }
+
+private:
+    RemoteDeviceSession session_;
+    std::unique_ptr<net::Stream> stream_;
+};
+
+}  // namespace
+
+RemoteDeviceSession open_remote_session(DeviceConnection& device) {
+    const int major = ios_major_version(device);
+    const std::string version = major > 0 ? "iOS " + std::to_string(major) : "this device";
+
+    std::unique_ptr<net::Stream> link;
+    try {
+        link = device.start_service(kCoreDeviceProxyService);
+    } catch (const std::exception& error) {
+        throw DebugError(
+            "cannot open the CoreDevice tunnel that " + version +
+            " needs for debugging (the device said: " + error.what() +
+            "). Connect the device with a USB cable, unlock it, and check that Developer Mode is "
+            "on (`winx device devmode`); the tunnel is not available over Wi-Fi on every device.");
+    }
+
+    RemoteDeviceSession session;
+    try {
+        session.tunnel = CoreDeviceTunnel::start(std::move(link));
+        session.discovery = std::make_unique<RemoteXpcConnection>(
+            session.tunnel->connect(session.tunnel->parameters().rsd_port));
+        session.info = discover_services(*session.discovery,
+                                         discovery_host_uuid(device.pair_record().host_id));
+    } catch (const DebugError&) {
+        throw;
+    } catch (const std::exception& error) {
+        throw DebugError(std::string("the CoreDevice tunnel to the device failed: ") + error.what());
+    }
+    return session;
+}
+
 std::unique_ptr<net::Stream> open_debugserver(DeviceConnection& device) {
+    const int major = ios_major_version(device);
+    if (major >= 17) {
+        RemoteDeviceSession session = open_remote_session(device);
+        const RsdService* proxy = session.info.find(kDebugProxyService);
+        if (!proxy) {
+            bool mounted = true;
+            try {
+                mounted = developer_image_mounted(device);
+            } catch (const std::exception&) {
+            }
+            if (!mounted) {
+                throw DebugError(
+                    "the device does not offer a debugging service because no developer disk image "
+                    "is mounted. iOS 17 and later use a personalized image; mount it (for example "
+                    "with `ideviceimagemounter` or from Xcode) and try again.");
+            }
+            throw DebugError(
+                "the device does not offer a debugging service (" +
+                std::to_string(session.info.services.size()) +
+                " other services were listed). Check that Developer Mode is on (`winx device "
+                "devmode`) and that the developer disk image is mounted, then try again.");
+        }
+        try {
+            std::unique_ptr<net::Stream> stream = session.tunnel->connect(proxy->port);
+            return std::make_unique<TunnelledDebugServer>(std::move(session), std::move(stream));
+        } catch (const std::exception& error) {
+            throw DebugError(std::string("cannot reach the device's debugging service: ") + error.what());
+        }
+    }
+
     try {
         return device.start_service(kDebugServerService);
     } catch (const std::exception& error) {
-        const int major = ios_major_version(device);
-        if (major >= 17) {
-            throw DebugError(
-                "iOS 17 and later start debugserver only through a CoreDevice tunnel, which this "
-                "tool does not set up yet; debugging works on devices running iOS 16 or earlier "
-                "(the device said: " +
-                std::string(error.what()) + ")");
-        }
         bool mounted = true;
         try {
             mounted = developer_image_mounted(device);

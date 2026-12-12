@@ -117,13 +117,14 @@ USB), the same commands work without the cable. Add `--connection wifi` to insis
 | `winx sdk install <Xcode.xip>`, `winx sdk status` | Manage the iOS SDK bundle |
 | `winx new <Name>` | Create a SwiftUI project (SwiftPM package + `xtool.yml`) |
 | `winx build`, `winx dev` | Build only; or build, sign and install |
-| `winx debug [--relay-only] [--lldb <path>]` | Build, install, start the app held at its first instruction and attach `lldb.exe` (iOS 16 and earlier) |
+| `winx debug [--relay-only] [--lldb <path>]` | Build, install, start the app held at its first instruction and attach `lldb.exe` (any iOS version; iOS 17 and later go through the CoreDevice tunnel) |
 | `winx export [-m development\|ad-hoc\|app-store] [-o file.ipa]` | Build release, sign for distribution and write an `.ipa` |
 | `winx ipa info <file.ipa>` | What an `.ipa` contains, who it is signed for, and whether its signature is consistent |
 | `winx extension add <Name> [-k widget\|notification-service\|custom]` | Add an app extension target to the project |
 | `winx sign <App.app> [--verify] [--adhoc]` | Code-sign a bundle or Mach-O, or check a signature |
 | `winx install <App.app\|file.ipa>`, `winx uninstall <bundle-id>` | Install or remove an app (App Store `.ipa` files are refused: they cannot run on a device directly) |
 | `winx device apps\|log\|devmode [--reveal]\|wifi [on\|off]` | Installed apps, live device log, Developer Mode, Wi-Fi connections |
+| `winx device tunnel` | iOS 17 and later: open the CoreDevice tunnel and list the services the device offers (shows whether debugging is available) |
 | `winx --version` | The installed version |
 
 ## IDE features
@@ -187,19 +188,46 @@ What it needs:
 - an app signed with **`get-task-allow`**: the development profile `winx dev` uses; exports for
   distribution are not debuggable (the command checks and says so);
 - **Developer Mode** on, and a **developer disk image mounted** on the device (mount one with
-  Xcode-independent tools such as `ideviceimagemounter`);
-- a device running **iOS 16 or earlier**. iOS 17 and later start `debugserver` only through a
-  CoreDevice tunnel (RemoteXPC over a virtual network interface), which WinXcode does not implement
-  yet; on those devices the command stops with an explanation instead of failing obscurely.
+  Xcode-independent tools such as `ideviceimagemounter`). On iOS 17 and later this is the
+  *personalized* image;
+- a device connected **by USB cable** for iOS 17 and later (see below). iOS 16 and earlier also
+  work over Wi-Fi.
+
+### iOS 17 and later
+
+From iOS 17 the device no longer starts `debugserver` as an ordinary lockdown service. Developer
+services sit behind the **CoreDevice tunnel**: one lockdown service
+(`com.apple.internal.devicecompute.CoreDeviceProxy`) carries a private IPv6 network, a
+service-discovery port on that network (RemoteXPC over HTTP/2) names the TCP port of every
+service, and the debug service is one of them. `winx debug` does all of that itself:
+
+1. opens the tunnel over the paired USB connection (no Apple software beyond Apple Mobile Device
+   Service is needed);
+2. runs TCP over it **in user mode**, so no virtual network adapter, driver or administrator
+   rights are needed;
+3. asks the device which port `com.apple.internal.dt.remote.debugproxy` listens on, connects, and
+   from there behaves exactly as it does for older devices: the app is started held at its first
+   instruction and LLDB is attached through the loopback relay.
+
+`winx device tunnel` runs steps 1 and 2 and prints the tunnel addresses and every service the
+device lists, which is the first thing to look at if debugging does not start. If the debug
+service is missing from the list, the developer disk image is not mounted or Developer Mode is
+off.
 
 > [!NOTE]
 > The debugging path is covered by automated tests against scripted fakes (the GDB remote protocol
-> handshake, the relay, the Debug Adapter Protocol session) but has **not been run against a real
-> device, `lldb` or `lldb-dap`**. Details that only a device settles (whether `lldb-dap` needs extra
-> `platform` settings to find system libraries without an Xcode DeviceSupport folder, for instance)
-> may need adjusting. `winx debug --relay-only` starts the app and the relay and prints the lldb
-> commands, which helps when working out what a particular lldb build wants. Breakpoints are kept
-> by line number and do not move when you edit lines above them.
+> handshake, the relay, the Debug Adapter Protocol session, and for iOS 17 and later the tunnel
+> handshake, the user-mode TCP, the HTTP/2 and RemoteXPC service discovery and a fake device that
+> terminates the tunnel), but has **not been run against a real device, `lldb` or `lldb-dap`**.
+> The user-mode TCP was also exercised against the Linux kernel's TCP stack, including packet loss
+> and a stalled reader. The iOS 17 and later wire details (the tunnel handshake, the RemoteXPC
+> handshake that newer releases require, and the launch conversation with the debug proxy) follow
+> what is publicly documented for iOS 17 and later; **nothing was checked against iOS 26 or 27
+> hardware**, and Apple has changed the discovery handshake between releases before. If a device
+> refuses, `winx device tunnel` and `winx debug --relay-only` show how far it got. Details that
+> only a device settles (whether `lldb-dap` needs extra `platform` settings to find system
+> libraries without an Xcode DeviceSupport folder, for instance) may need adjusting. Breakpoints
+> are kept by line number and do not move when you edit lines above them.
 
 ## Two ways to sign in
 
@@ -220,7 +248,7 @@ apps/win_ide/            winxcode.exe: Dear ImGui IDE
 tools/winx/              winx.exe: command-line front end
 tools/ld64_shim/         linker shim used inside the SDK bundle
 libs/winx_core/          plist, DER, crypto, HTTP, sockets, files
-libs/win_device_transport/  usbmux, lockdown, TLS, pairing, device services
+libs/win_device_transport/  usbmux, lockdown, TLS, pairing, device services, CoreDevice tunnel (user-mode TCP, RemoteXPC)
 libs/win_dev_auth/       API keys, Apple ID (GrandSlam/SRP), anisette, provisioning
 libs/win_codesign/       Mach-O and bundle code signing
 libs/win_build_driver/   Swift build orchestration
@@ -243,11 +271,12 @@ tests/                   Catch2 tests with fake device and fake Swift toolchain
 - [x] ImGui IDE with Swift highlighting and Run
 - [x] Prebuilt binaries and a Windows installer (installer, zip, Scoop bucket and winget manifests; built by the release workflow)
 - [x] Wi-Fi device connections
-- [x] LLDB debugging from the IDE (iOS 16 and earlier; see [Debugging](#debugging))
+- [x] LLDB debugging from the IDE (see [Debugging](#debugging))
 - [x] SourceKit-LSP code completion in the IDE
 - [x] App extensions and multi-target projects
 - [x] `.ipa` export for distribution
-- [ ] Debugging on iOS 17 and later (CoreDevice tunnel)
+- [x] Debugging on iOS 17 and later through the CoreDevice tunnel (not yet verified on a real device)
+- [ ] Debugging over Wi-Fi on iOS 17 and later (needs the remote pairing protocol)
 - [ ] Mounting the developer disk image from WinXcode
 - [ ] Code-signed release binaries
 

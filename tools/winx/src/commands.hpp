@@ -122,6 +122,7 @@ int run_uninstall(const DeviceOptions& options);
 int run_apps(const DeviceOptions& options);
 int run_devmode(const DeviceOptions& options);
 int run_wifi(const DeviceOptions& options);
+int run_tunnel(const DeviceOptions& options);
 int run_log(const DeviceOptions& options);
 int run_sign(const SignOptions& options);
 int run_devices(const DevicesOptions& options);

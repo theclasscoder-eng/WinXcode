@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -12,7 +13,9 @@
 #include <string_view>
 #include <thread>
 
+#include "winx/core_device_tunnel.hpp"
 #include "winx/lockdown.hpp"
+#include "winx/remote_xpc.hpp"
 #include "winx/socket.hpp"
 
 // Debugging an app on the device: reaching debugserver, and a loopback
@@ -26,6 +29,8 @@ public:
 
 inline constexpr const char* kDebugServerService = "com.apple.debugserver";
 inline constexpr const char* kImageMounterService = "com.apple.mobile.mobile_image_mounter";
+// iOS 17 and later: debugserver sits behind this service of the CoreDevice tunnel.
+inline constexpr const char* kDebugProxyService = "com.apple.internal.dt.remote.debugproxy";
 
 // Whether a developer disk image (or, on newer iOS, the personalized one) is
 // mounted. debugserver lives on that image, so it is the first thing to check
@@ -35,9 +40,25 @@ bool developer_image_mounted(DeviceConnection& device);
 // First part of the device's ProductVersion, 0 if unknown.
 int ios_major_version(DeviceConnection& device);
 
+// An open CoreDevice tunnel (iOS 17 and later) and what the device's
+// service-discovery port said was reachable through it.
+struct RemoteDeviceSession {
+    std::shared_ptr<CoreDeviceTunnel> tunnel;
+    // The discovery connection stays open for as long as the session is used:
+    // a device may close its service ports when it goes away.
+    std::unique_ptr<RemoteXpcConnection> discovery;
+    RsdInfo info;
+};
+
+// Opens the CoreDevice tunnel and runs service discovery. Throws DebugError
+// with something to act on.
+RemoteDeviceSession open_remote_session(DeviceConnection& device);
+
 // Starts debugserver and returns the raw conversation. Throws DebugError with
-// something to act on: mount the image, turn on Developer Mode, or (for iOS 17
-// and later) that this tool does not reach the device that way yet.
+// something to act on: mount the image, turn on Developer Mode, or that the
+// device cannot be reached. iOS 16 and earlier start debugserver as a
+// lockdown service; iOS 17 and later reach it through the CoreDevice tunnel,
+// and the returned stream keeps that tunnel open until it is destroyed.
 std::unique_ptr<net::Stream> open_debugserver(DeviceConnection& device);
 
 // Listens on 127.0.0.1, waits for one debugger to connect, and copies bytes

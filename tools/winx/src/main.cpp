@@ -115,6 +115,9 @@ int main(int argc, char** argv) {
     devmode->add_flag("--reveal", device_options.reveal,
                       "Make the Developer Mode switch appear in Settings");
     add_device_flags(devmode);
+    CLI::App* tunnel = device->add_subcommand(
+        "tunnel", "Open the iOS 17+ CoreDevice tunnel and list the services the device offers");
+    add_device_flags(tunnel);
 
     // ---- project commands ----
     winx::cli::BuildOptions build_options;
@@ -136,7 +139,7 @@ int main(int argc, char** argv) {
         ->check(CLI::IsMember({"auto", "usb", "wifi"}));
 
     CLI::App* debug = app.add_subcommand(
-        "debug", "Build, sign, install and start the app under lldb (iOS 16 and earlier)");
+        "debug", "Build, sign, install and start the app under lldb");
     add_build_flags(debug);
     debug->add_option("-u,--udid", build_options.udid,
                       "Device to debug on (default: the only attached device)");
@@ -224,6 +227,7 @@ int main(int argc, char** argv) {
         if (log->parsed()) return winx::cli::run_log(device_options);
         if (devmode->parsed()) return winx::cli::run_devmode(device_options);
         if (wifi->parsed()) return winx::cli::run_wifi(device_options);
+        if (tunnel->parsed()) return winx::cli::run_tunnel(device_options);
         if (sign->parsed()) return winx::cli::run_sign(sign_options);
         if (devices->parsed()) return winx::cli::run_devices(devices_options);
         if (login->parsed()) return winx::cli::run_auth_login(login_options);

@@ -19,6 +19,7 @@ constexpr std::uint16_t kAfcPort = 5001;
 constexpr std::uint16_t kInstallPort = 5002;
 constexpr std::uint16_t kSyslogPort = 5003;
 constexpr std::uint16_t kAmfiPort = 5004;
+constexpr std::uint16_t kProxyPort = 5005;  // CoreDeviceProxy: the iOS 17+ tunnel
 
 crypto::Bytes pem_bytes(std::string_view label, const crypto::Bytes& der) {
     const std::string pem = pem_encode(label, der);
@@ -193,7 +194,7 @@ void FakeDevice::serve(net::Socket socket) {
 
     const auto network_port = static_cast<std::uint16_t>(request.payload.int_at("PortNumber").value_or(0));
     const auto port = static_cast<std::uint16_t>((network_port << 8) | (network_port >> 8));
-    if (port != device::kLockdownPort && (port < kAfcPort || port > kAmfiPort)) {
+    if (port != device::kLockdownPort && (port < kAfcPort || port > kProxyPort)) {
         result(3);  // connection refused
         return;
     }
@@ -210,6 +211,7 @@ void FakeDevice::serve(net::Socket socket) {
     if (port == kInstallPort) serve_installation_proxy(*stream);
     if (port == kSyslogPort) serve_syslog(*stream);
     if (port == kAmfiPort) serve_amfi(*stream);
+    if (port == kProxyPort) core_device.serve(*stream);
 }
 
 void FakeDevice::serve_lockdown(std::unique_ptr<net::Stream> stream) {
@@ -285,6 +287,7 @@ void FakeDevice::serve_lockdown(std::unique_ptr<net::Stream> stream) {
             if (service == "com.apple.mobile.installation_proxy") port = kInstallPort;
             if (service == "com.apple.syslog_relay") port = kSyslogPort;
             if (service == "com.apple.amfi.lockdown") port = kAmfiPort;
+            if (service == device::kCoreDeviceProxyService) port = kProxyPort;
             if (!in_session) {
                 reply.set("Error", "SessionInactive");
             } else if (port == 0) {

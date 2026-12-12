@@ -105,6 +105,7 @@ public:
                                  ConnectionPreference preference = ConnectionPreference::Any);
 
     const UsbmuxDevice& device() const noexcept { return device_; }
+    const PairRecord& pair_record() const noexcept { return record_; }
 
     plist::Value get_value(std::string_view key, std::string_view domain = {});
     void set_value(std::string_view key, const plist::Value& value, std::string_view domain = {});
