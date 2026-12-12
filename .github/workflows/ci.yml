@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache fetched dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: deps-${{ runner.os }}-${{ hashFiles('cmake/Dependencies.cmake') }}
+
+      - name: Configure
+        run: cmake --preset vs2022-x64
+
+      - name: Build
+        run: cmake --build --preset release
+
+      - name: Test
+        run: ctest --preset release
+
+      - name: Install layout and smoke test
+        shell: pwsh
+        run: |
+          cmake --install build --config Release --prefix staging
+          foreach ($file in 'bin/winx.exe', 'bin/winx-ld64-shim.exe', 'bin/winxcode.exe', 'LICENSE') {
+            if (-not (Test-Path "staging/$file")) { throw "missing from the install: $file" }
+          }
+          & staging/bin/winx.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'winx --version failed' }

@@ -5,10 +5,12 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "memory_stream.hpp"
 #include "winx/lockdown.hpp"
 #include "winx/plist.hpp"
 #include "winx/socket.hpp"
@@ -267,4 +269,143 @@ TEST_CASE("device info is read over a lockdown tunnel", "[lockdown]") {
     CHECK(requests[0] == "Connect");
     CHECK(requests[1] == "QueryType");
     CHECK(requests[2] == "GetValue:DeviceName");
+}
+
+namespace {
+
+device::UsbmuxDevice make_device(std::uint32_t id, const std::string& udid, device::ConnectionType type) {
+    device::UsbmuxDevice device;
+    device.device_id = id;
+    device.udid = udid;
+    device.connection = type;
+    return device;
+}
+
+}  // namespace
+
+TEST_CASE("Wi-Fi devices report the address usbmux reaches them at", "[usbmux][wifi]") {
+    // BSD sockaddr_in: length, family 2, port, then the IPv4 address.
+    const std::vector<std::uint8_t> v4 = {16, 2, 0xF2, 0x7E, 192, 168, 1, 20, 0, 0, 0, 0, 0, 0, 0, 0};
+    CHECK(device::parse_network_address(v4) == "192.168.1.20");
+
+    std::vector<std::uint8_t> v6(28, 0);
+    v6[0] = 28;
+    v6[1] = 30;  // AF_INET6 on BSD
+    v6[8] = 0xFE;
+    v6[9] = 0x80;
+    v6[22] = 0x12;
+    v6[23] = 0x34;
+    CHECK(device::parse_network_address(v6) == "fe80:0:0:0:0:0:0:1234");
+
+    CHECK(device::parse_network_address({}).empty());
+    CHECK(device::parse_network_address(std::vector<std::uint8_t>{16, 99, 0, 0, 1, 2, 3, 4}).empty());
+    CHECK(device::parse_network_address(std::vector<std::uint8_t>{16, 2, 0, 0, 1}).empty());  // truncated
+
+    std::vector<device::UsbmuxDevice> devices;
+    {
+        FakeServer server([&](net::Socket& socket) {
+            const wire::Packet request = wire::read_packet(socket);
+            Value wifi = Dict{
+                {"MessageType", "Attached"},
+                {"DeviceID", 12},
+                {"Properties", Dict{{"ConnectionType", "Network"},
+                                    {"DeviceID", 12},
+                                    {"SerialNumber", "00008110001A2B3C4D5E6F78"},
+                                    {"EscapedFullServiceName", "aa._apple-mobdev2._tcp.local."},
+                                    {"NetworkAddress", plist::Data{v4}}}}};
+            wire::write_packet(socket, Dict{{"DeviceList", Array{wifi}}}, request.header.tag);
+        });
+        devices = device::UsbmuxClient(server.endpoint()).list_devices();
+    }
+    REQUIRE(devices.size() == 1);
+    CHECK(devices[0].connection == device::ConnectionType::Network);
+    CHECK(devices[0].network_address == "192.168.1.20");
+    CHECK(devices[0].service_name == "aa._apple-mobdev2._tcp.local.");
+}
+
+TEST_CASE("the right transport is chosen when a phone is reachable more than one way",
+          "[usbmux][wifi]") {
+    using device::ConnectionPreference;
+    using device::ConnectionType;
+    std::string error;
+    const std::vector<device::UsbmuxDevice> both = {
+        make_device(3, "AAAA", ConnectionType::Network),
+        make_device(2, "AAAA", ConnectionType::Usb),
+    };
+
+    SECTION("USB wins when nothing is asked for") {
+        const auto* chosen = device::choose_device(both, "", ConnectionPreference::Any, error);
+        REQUIRE(chosen != nullptr);
+        CHECK(chosen->device_id == 2);
+    }
+    SECTION("Wi-Fi can be insisted on") {
+        const auto* chosen = device::choose_device(both, "AAAA", ConnectionPreference::Wifi, error);
+        REQUIRE(chosen != nullptr);
+        CHECK(chosen->device_id == 3);
+    }
+    SECTION("a phone that is only on Wi-Fi is still found by default") {
+        const std::vector<device::UsbmuxDevice> only = {make_device(3, "AAAA", ConnectionType::Network)};
+        const auto* chosen = device::choose_device(only, "", ConnectionPreference::Any, error);
+        REQUIRE(chosen != nullptr);
+        CHECK(chosen->device_id == 3);
+    }
+    SECTION("asking for Wi-Fi when the phone is only on a cable says how to fix it") {
+        const std::vector<device::UsbmuxDevice> only = {make_device(2, "AAAA", ConnectionType::Usb)};
+        CHECK(device::choose_device(only, "AAAA", ConnectionPreference::Wifi, error) == nullptr);
+        CHECK(error.find("winx device wifi on") != std::string::npos);
+    }
+    SECTION("asking for USB when the phone is only on Wi-Fi says so") {
+        const std::vector<device::UsbmuxDevice> only = {make_device(3, "AAAA", ConnectionType::Network)};
+        CHECK(device::choose_device(only, "", ConnectionPreference::Usb, error) == nullptr);
+        CHECK(error.find("only reachable over Wi-Fi") != std::string::npos);
+    }
+    SECTION("two different phones need a UDID") {
+        const std::vector<device::UsbmuxDevice> two = {make_device(2, "AAAA", ConnectionType::Usb),
+                                                       make_device(5, "BBBB", ConnectionType::Usb)};
+        CHECK(device::choose_device(two, "", ConnectionPreference::Any, error) == nullptr);
+        CHECK(error.find("--udid") != std::string::npos);
+        const auto* chosen = device::choose_device(two, "BBBB", ConnectionPreference::Any, error);
+        REQUIRE(chosen != nullptr);
+        CHECK(chosen->device_id == 5);
+    }
+    SECTION("nothing attached, or the wrong UDID") {
+        CHECK(device::choose_device({}, "", ConnectionPreference::Any, error) == nullptr);
+        CHECK(error == "no device is attached");
+        CHECK(device::choose_device(both, "ZZZZ", ConnectionPreference::Any, error) == nullptr);
+        CHECK(error == "device ZZZZ is not attached");
+    }
+}
+
+TEST_CASE("connection preferences are parsed from the command line", "[usbmux][wifi]") {
+    using device::ConnectionPreference;
+    CHECK(device::parse_connection_preference("auto") == ConnectionPreference::Any);
+    CHECK(device::parse_connection_preference("usb") == ConnectionPreference::Usb);
+    CHECK(device::parse_connection_preference("wifi") == ConnectionPreference::Wifi);
+    CHECK_FALSE(device::parse_connection_preference("bluetooth").has_value());
+    CHECK(device::to_string(ConnectionPreference::Wifi) == "wifi");
+}
+
+TEST_CASE("lockdown settings are written with SetValue", "[lockdown][wifi]") {
+    auto pair = test::make_stream_pair();
+    std::optional<Value> seen;
+    std::thread device([&, stream = std::move(pair.server)] {
+        try {
+            seen = device::lockdown_wire::read_message(*stream);
+            device::lockdown_wire::write_message(*stream, Dict{{"Request", "SetValue"}});
+            const Value second = device::lockdown_wire::read_message(*stream);
+            (void)second;
+            device::lockdown_wire::write_message(*stream, Dict{{"Error", "GetProhibited"}});
+        } catch (const std::exception&) {
+        }
+    });
+    device::LockdownClient client(std::move(pair.client));
+    client.set_value("EnableWifiConnections", Value(true), "com.apple.mobile.wireless_lockdown");
+    CHECK_THROWS_AS(client.set_value("Anything", Value(1)), device::LockdownError);
+    device.join();
+
+    REQUIRE(seen.has_value());
+    CHECK(seen->string_at("Request") == "SetValue");
+    CHECK(seen->string_at("Key") == "EnableWifiConnections");
+    CHECK(seen->string_at("Domain") == "com.apple.mobile.wireless_lockdown");
+    CHECK(seen->bool_at("Value") == true);
 }

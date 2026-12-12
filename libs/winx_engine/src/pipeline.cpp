@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <format>
+#include <map>
 
 #include "winx/apple_id.hpp"
 #include "winx/auth_session.hpp"
@@ -46,24 +47,20 @@ plist::Value merge_entitlements(const plist::Value& from_profile, const plist::V
 
 }  // namespace
 
-TargetDevice resolve_attached_device(const std::string& udid) {
+TargetDevice resolve_attached_device(const std::string& udid,
+                                     device::ConnectionPreference connection) {
     const device::UsbmuxEndpoint endpoint;
     const std::vector<device::UsbmuxDevice> devices = device::UsbmuxClient(endpoint).list_devices();
-    if (devices.empty()) throw device::LockdownError("no device is attached");
-
-    const device::UsbmuxDevice* chosen = nullptr;
-    for (const device::UsbmuxDevice& candidate : devices) {
-        if (udid.empty() || candidate.udid == udid) {
-            if (chosen && chosen->udid != candidate.udid) {
-                throw device::LockdownError("several devices are attached; choose one");
-            }
-            if (!chosen || candidate.connection == device::ConnectionType::Usb) chosen = &candidate;
-        }
-    }
-    if (!chosen) throw device::LockdownError(std::format("device {} is not attached", udid));
+    std::string problem;
+    const device::UsbmuxDevice* chosen = device::choose_device(devices, udid, connection, problem);
+    if (!chosen) throw device::LockdownError(problem);
 
     TargetDevice target;
     target.udid = chosen->udid;
+    // Install over the transport that was picked, not whichever is first.
+    target.connection = chosen->connection == device::ConnectionType::Network
+                            ? device::ConnectionPreference::Wifi
+                            : device::ConnectionPreference::Usb;
     try {
         target.name = device::query_device_info(endpoint, chosen->device_id).name;
     } catch (const std::exception&) {
@@ -73,11 +70,21 @@ TargetDevice resolve_attached_device(const std::string& udid) {
     return target;
 }
 
-SigningMaterial provision_with_stored_sign_in(const std::string& bundle_id,
-                                              const TargetDevice& target,
-                                              const std::function<void(const std::string&)>& log) {
+namespace {
+
+SigningMaterial provision_kind(const std::string& bundle_id, auth::ProfileKind kind,
+                               const std::optional<TargetDevice>& target,
+                               const std::function<void(const std::string&)>& log) {
     const auth::AuthStore store(app_data_dir());
     const auth::AuthState state = store.load();
+    if (kind != auth::ProfileKind::Development &&
+        state.mode == auth::AuthState::Mode::AppleId) {
+        throw auth::ApiError(
+            403, "DISTRIBUTION_NEEDS_API_KEY",
+            "ad-hoc and App Store builds need an App Store Connect API key; an Apple ID "
+            "session can only create development certificates. Create a key under Users and "
+            "Access > Integrations in App Store Connect and sign in with `winx auth login --key`");
+    }
     const http::Client client;
     auth::DeveloperApi api(auth::make_transport(state, store, client));
     auth::IdentityStore identities(app_data_dir());
@@ -85,8 +92,11 @@ SigningMaterial provision_with_stored_sign_in(const std::string& bundle_id,
 
     auth::ProvisionRequest request;
     request.bundle_id = bundle_id;
-    request.device_udid = target.udid;
-    request.device_name = target.name;
+    request.kind = kind;
+    if (target) {
+        request.device_udid = target->udid;
+        request.device_name = target->name;
+    }
     request.account = state.account();
     auth::ProvisionResult provisioned = provisioner.provision(request);
     const auth::AppleCertificates apple =
@@ -105,9 +115,23 @@ SigningMaterial provision_with_stored_sign_in(const std::string& bundle_id,
     return material;
 }
 
+}  // namespace
+
+SigningMaterial provision_with_stored_sign_in(const std::string& bundle_id,
+                                              const TargetDevice& target,
+                                              const std::function<void(const std::string&)>& log) {
+    return provision_kind(bundle_id, auth::ProfileKind::Development, target, log);
+}
+
+SigningMaterial provision_export_with_stored_sign_in(
+    const std::string& bundle_id, ExportMethod method, const std::optional<TargetDevice>& device,
+    const std::function<void(const std::string&)>& log) {
+    return provision_kind(bundle_id, profile_kind_for(method), device, log);
+}
+
 void install_on_device(const fs::path& bundle, const TargetDevice& target,
                        const std::function<void(const std::string&, int)>& progress) {
-    device::DeviceConnection connection = device::DeviceConnection::open({}, target.udid);
+    device::DeviceConnection connection = device::DeviceConnection::open({}, target.udid, target.connection);
     device::install_app(connection, bundle, progress);
 }
 
@@ -174,6 +198,7 @@ PipelineResult run_pipeline(const PipelineOptions& options, const EventSink& sin
         bundle_request.executable = built.executable;
         bundle_request.bin_dir = built.bin_dir;
         bundle_request.output_dir = options.project_dir / L".build" / L"winx" / L"products";
+        bundle_request.extensions = built.extensions;
         const build::BundleResult bundled = build::assemble_bundle(bundle_request);
         for (const std::string& warning : bundled.warnings) {
             emit(sink, Event::Kind::Warning, warning);
@@ -190,17 +215,54 @@ PipelineResult run_pipeline(const PipelineOptions& options, const EventSink& sin
             return result;
         }
 
+        const bool exporting = options.export_ipa.has_value();
+        const ExportMethod method = exporting ? options.export_ipa->method : ExportMethod::Development;
+        // Ad-hoc and App Store exports are not tied to a phone being attached.
+        const bool needs_device = !exporting || method == ExportMethod::Development;
+
         emit(sink, Event::Kind::Stage, "Provisioning");
-        const TargetDevice target = options.resolve_device ? options.resolve_device(options.udid)
-                                                           : resolve_attached_device(options.udid);
+        std::optional<TargetDevice> target;
+        if (needs_device) {
+            target = options.resolve_device
+                         ? options.resolve_device(options.udid)
+                         : resolve_attached_device(options.udid, options.connection);
+        }
         const auto log = [&](const std::string& line) { emit(sink, Event::Kind::Log, line); };
-        SigningMaterial material =
-            options.provision ? options.provision(bundled.bundle_id, target, log)
-                              : provision_with_stored_sign_in(bundled.bundle_id, target, log);
-        if (!config.entitlements_path.empty()) {
-            const fs::path path = options.project_dir / to_wide(config.entitlements_path);
-            material.entitlements =
-                merge_entitlements(material.entitlements, plist::load_file(path));
+        const auto provision_one = [&](const std::string& bundle_id) -> SigningMaterial {
+            if (exporting) {
+                return options.provision_export
+                           ? options.provision_export(bundle_id, method, target, log)
+                           : provision_export_with_stored_sign_in(bundle_id, method, target, log);
+            }
+            return options.provision ? options.provision(bundle_id, *target, log)
+                                     : provision_with_stored_sign_in(bundle_id, *target, log);
+        };
+        // The user's entitlements file may add keys. A store build must not be
+        // debuggable, whatever it says.
+        const auto finish_entitlements = [&](SigningMaterial& material, const std::string& path) {
+            if (!path.empty()) {
+                material.entitlements = merge_entitlements(
+                    material.entitlements, plist::load_file(options.project_dir / to_wide(path)));
+            }
+            if (exporting && method != ExportMethod::Development &&
+                material.entitlements.is<plist::Dict>()) {
+                plist::Dict entitlements = material.entitlements.as_dict();
+                entitlements.set("get-task-allow", false);
+                material.entitlements = std::move(entitlements);
+            }
+        };
+
+        SigningMaterial material = provision_one(bundled.bundle_id);
+        finish_entitlements(material, config.entitlements_path);
+        // Each extension is its own App ID with its own profile.
+        std::map<std::string, codesign::NestedSigning> extension_signing;
+        std::vector<SigningMaterial> extension_materials;  // keeps their identities alive
+        for (const build::ExtensionBundle& extension : bundled.extensions) {
+            log("Provisioning extension " + extension.bundle_id);
+            SigningMaterial own = provision_one(extension.bundle_id);
+            finish_entitlements(own, extension.entitlements_path);
+            extension_signing[extension.bundle_id] = {own.provisioning_profile, own.entitlements};
+            extension_materials.push_back(std::move(own));
         }
 
         emit(sink, Event::Kind::Stage, "Signing");
@@ -208,9 +270,46 @@ PipelineResult run_pipeline(const PipelineOptions& options, const EventSink& sin
         sign_options.entitlements = material.entitlements;
         sign_options.provisioning_profile = material.provisioning_profile;
         sign_options.log = log;
+        if (!extension_signing.empty()) {
+            sign_options.nested_signing =
+                [&](const std::string& identifier) -> std::optional<codesign::NestedSigning> {
+                const auto found = extension_signing.find(identifier);
+                if (found == extension_signing.end()) return std::nullopt;
+                return found->second;
+            };
+        }
         codesign::sign_bundle(bundled.bundle, material.credentials, sign_options);
         if (const auto problems = codesign::verify_bundle(bundled.bundle); !problems.empty()) {
             result.error = "the signed bundle failed its self-check: " + problems.front();
+            return result;
+        }
+        if (exporting) {
+            if (options.stop.stop_requested()) {
+                result.cancelled = true;
+                result.error = "cancelled";
+                return result;
+            }
+            emit(sink, Event::Kind::Stage, "Exporting");
+            fs::path output = options.export_ipa->output;
+            if (output.empty()) {
+                output = options.project_dir / L".build" / L"winx" / L"export" /
+                         to_wide(built.product + ".ipa");
+            }
+            write_ipa(bundled.bundle, output);
+            // Open it again the way a device or App Store Connect would.
+            const IpaInfo exported = inspect_ipa(output);
+            if (!exported.problems.empty()) {
+                result.error = "the exported .ipa failed its self-check: " + exported.problems.front();
+                return result;
+            }
+            if (exported.profile_kind != to_string(profile_kind_for(method)) &&
+                method != ExportMethod::Development) {
+                result.error = std::format("the .ipa carries a {} profile, not an {} one",
+                                           exported.profile_kind, to_string(method));
+                return result;
+            }
+            result.ipa = output;
+            result.success = true;
             return result;
         }
         if (!options.install) {
@@ -224,13 +323,14 @@ PipelineResult run_pipeline(const PipelineOptions& options, const EventSink& sin
         }
 
         emit(sink, Event::Kind::Stage, "Installing");
+        const TargetDevice& install_target = *target;
         const auto progress = [&](const std::string& stage, int percent) {
             emit(sink, Event::Kind::Progress, stage, percent);
         };
         if (options.install_bundle) {
-            options.install_bundle(bundled.bundle, target, progress);
+            options.install_bundle(bundled.bundle, install_target, progress);
         } else {
-            install_on_device(bundled.bundle, target, progress);
+            install_on_device(bundled.bundle, install_target, progress);
         }
         result.success = true;
     } catch (const std::exception& error) {

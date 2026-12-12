@@ -9,6 +9,7 @@
 
 #include "winx/plist.hpp"
 #include "winx/project.hpp"
+#include "winx/swiftpm.hpp"
 
 // Assembles an iOS .app bundle from build products.
 namespace winx::build {
@@ -24,11 +25,22 @@ struct BundleRequest {
     // libraries found here are copied into the app.
     std::filesystem::path bin_dir;
     std::filesystem::path output_dir;
+    // Built executables of the extensions listed in config.extensions.
+    std::vector<ExtensionBinary> extensions;
+};
+
+struct ExtensionBundle {
+    std::string product;
+    std::filesystem::path bundle;  // .../Hello.app/PlugIns/<product>.appex
+    std::string bundle_id;
+    // The user's entitlements file for it, relative to the project; may be empty.
+    std::string entitlements_path;
 };
 
 struct BundleResult {
     std::filesystem::path bundle;
     std::string bundle_id;
+    std::vector<ExtensionBundle> extensions;
     std::vector<std::string> warnings;
 };
 
@@ -36,6 +48,15 @@ struct BundleResult {
 // plist when the project has one.
 plist::Value make_info_plist(const BundleRequest& request, const std::string& bundle_id,
                              const plist::Value* user_plist);
+
+// Info.plist for an app extension: the keys iOS requires, its version taken
+// from the app (a mismatch is rejected by the App Store), overlaid with the
+// extension's own plist, which must declare NSExtension. Throws ProjectError
+// when it does not.
+plist::Value make_extension_info_plist(const BundleRequest& request,
+                                       const ExtensionConfig& extension,
+                                       const std::string& bundle_id, const plist::Value& app_info,
+                                       const plist::Value& user_plist);
 
 // Creates <output_dir>/<product>.app, replacing an existing one.
 BundleResult assemble_bundle(const BundleRequest& request);

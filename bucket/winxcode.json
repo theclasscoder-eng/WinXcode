@@ -1,0 +1,36 @@
+{
+    "version": "0.2.0",
+    "description": "Build, sign and install iOS apps natively on Windows",
+    "homepage": "https://github.com/theclasscoder-eng/WinXcode",
+    "license": "MIT",
+    "notes": [
+        "Building apps also needs Swift for Windows 6.4 or newer (scoop/winget: Swift.Toolchain) and an iOS SDK built from your own Xcode.xip: winx sdk install <Xcode.xip>.",
+        "Devices need Apple Devices or iTunes (Apple Mobile Device Service)."
+    ],
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/theclasscoder-eng/WinXcode/releases/download/v0.2.0/WinXcode-0.2.0-win64.zip",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+    },
+    "bin": "bin\\winx.exe",
+    "shortcuts": [
+        [
+            "bin\\winxcode.exe",
+            "WinXcode"
+        ]
+    ],
+    "checkver": {
+        "github": "https://github.com/theclasscoder-eng/WinXcode"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/theclasscoder-eng/WinXcode/releases/download/v$version/WinXcode-$version-win64.zip"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS.txt"
+        }
+    }
+}

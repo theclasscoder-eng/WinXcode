@@ -65,6 +65,12 @@ struct BuildRequest {
     std::stop_token stop;
 };
 
+// A built app extension executable.
+struct ExtensionBinary {
+    std::string product;
+    std::filesystem::path executable;
+};
+
 struct BuildResult {
     bool success = false;
     bool cancelled = false;
@@ -73,6 +79,8 @@ struct BuildResult {
     PackageInfo package;
     std::filesystem::path bin_dir;
     std::filesystem::path executable;
+    // One per extension in xtool.yml, in the same order.
+    std::vector<ExtensionBinary> extensions;
     std::vector<Diagnostic> diagnostics;
 };
 
@@ -82,6 +90,13 @@ struct BuildResult {
 std::string wrapper_manifest(const PackageInfo& package, const std::string& product,
                              const std::string& root_relative_path);
 std::string wrapper_target_name(const std::string& product);
+// The same, plus one executable per app extension. An extension does not
+// start at main: iOS runs it through Foundation's _NSExtensionMain, so that is
+// made its entry point, and it can find the app's frameworks two levels up.
+std::string wrapper_manifest(const PackageInfo& package, const std::string& product,
+                             const std::vector<std::string>& extension_products,
+                             const std::string& root_relative_path);
+std::string extension_target_name(const std::string& product);
 
 // Dumps the package, generates the wrapper under <project>/.build/winx and
 // runs `swift build --swift-sdk arm64-apple-ios`.

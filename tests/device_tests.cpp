@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,7 @@
 #include "winx/device_services.hpp"
 #include "winx/files.hpp"
 #include "winx/identity.hpp"
+#include "winx/ipa.hpp"
 #include "winx/lockdown.hpp"
 #include "winx/plist.hpp"
 #include "winx/text.hpp"
@@ -188,6 +190,35 @@ TEST_CASE("an app is uploaded and installed over a paired TLS session", "[device
     CHECK(stages[stages.size() - 2] == std::pair<std::string, int>{"InstallingApplication", 80});
 }
 
+TEST_CASE("an .ipa is uploaded as one file and installed as an archive", "[device][ipa]") {
+    test::FakeDevice fake;
+    const test::TempDir dir("winx_install_ipa");
+    const std::filesystem::path bundle = make_bundle(dir.path(), crypto::random_bytes(5000));
+    const std::filesystem::path ipa = dir.path() / "Hello.ipa";
+    engine::write_ipa(bundle, ipa);
+
+    device::DeviceConnection connection = device::DeviceConnection::open(fake.endpoint());
+    std::vector<std::pair<std::string, int>> stages;
+    device::install_ipa(connection, ipa, [&](const std::string& stage, int percent) {
+        stages.emplace_back(stage, percent);
+    });
+
+    const std::lock_guard lock(fake.mutex);
+    REQUIRE(fake.install_commands.size() == 1);
+    const plist::Value& command = fake.install_commands[0];
+    CHECK(command.string_at("PackagePath") == "PublicStaging/Hello.ipa");
+    // An archive carries no "Developer" package type: installd unpacks it.
+    CHECK(command.find("ClientOptions")->find("PackageType") == nullptr);
+    CHECK(fake.staged_at_install.at("PublicStaging/Hello.ipa") == read_file(ipa).value());
+    CHECK(fake.installed_bundle_ids.back() == "com.example.hello");
+    CHECK(fake.files.empty());  // the staged copy is removed
+    REQUIRE_FALSE(stages.empty());
+    CHECK(stages.front() == std::pair<std::string, int>{"Uploading", 0});
+    CHECK(stages.back().first == "Complete");
+
+    CHECK_THROWS_AS(device::install_ipa(connection, dir.path() / "missing.ipa"), device::InstallError);
+}
+
 TEST_CASE("installation failures are explained and cleaned up", "[device]") {
     test::FakeDevice fake;
     const test::TempDir dir("winx_install_fail");
@@ -299,6 +330,38 @@ TEST_CASE("Developer Mode status is read and its switch can be revealed", "[devi
     // The reply has been read, so the device has processed the request.
     const std::lock_guard lock(fake.mutex);
     CHECK(fake.developer_mode_revealed);
+}
+
+TEST_CASE("Wi-Fi connections are read, switched and honoured when choosing a transport",
+          "[device][wifi]") {
+    test::FakeDevice fake;
+    device::DeviceConnection connection = device::DeviceConnection::open(fake.endpoint());
+    // A phone that never enabled the setting has no value for it.
+    CHECK_FALSE(device::wifi_connections_enabled(connection));
+    device::set_wifi_connections(connection, true);
+    CHECK(device::wifi_connections_enabled(connection));
+    {
+        const std::lock_guard lock(fake.mutex);
+        CHECK(fake.wifi_connections == true);
+    }
+    device::set_wifi_connections(connection, false);
+    CHECK_FALSE(device::wifi_connections_enabled(connection));
+
+    SECTION("a USB-only phone cannot be opened over Wi-Fi") {
+        CHECK_THROWS_WITH(device::DeviceConnection::open(fake.endpoint(), {},
+                                                         device::ConnectionPreference::Wifi),
+                          Catch::Matchers::ContainsSubstring("winx device wifi on"));
+    }
+    SECTION("a Wi-Fi phone opens by default and is refused when USB is demanded") {
+        {
+            const std::lock_guard lock(fake.mutex);
+            fake.wifi_only = true;
+        }
+        CHECK_NOTHROW(device::DeviceConnection::open(fake.endpoint()));
+        CHECK_THROWS_WITH(device::DeviceConnection::open(fake.endpoint(), {},
+                                                         device::ConnectionPreference::Usb),
+                          Catch::Matchers::ContainsSubstring("only reachable over Wi-Fi"));
+    }
 }
 
 TEST_CASE("the device log is delivered line by line", "[device]") {

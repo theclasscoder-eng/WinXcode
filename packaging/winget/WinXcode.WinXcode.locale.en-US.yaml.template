@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: WinXcode.WinXcode
+PackageVersion: "@VERSION@"
+PackageLocale: en-US
+Publisher: WinXcode
+PackageName: WinXcode
+PackageUrl: https://github.com/theclasscoder-eng/WinXcode
+License: MIT
+LicenseUrl: https://github.com/theclasscoder-eng/WinXcode/blob/main/LICENSE
+ShortDescription: Build, sign and install iOS apps natively on Windows.
+Description: >-
+  A native Windows toolchain and IDE for iOS apps. Builds SwiftUI projects with Swift for Windows,
+  signs them, installs them on an iPhone over USB or Wi-Fi, debugs them with lldb and exports .ipa files.
+Moniker: winxcode
+Tags:
+  - ios
+  - swift
+  - ide
+  - xcode
+  - code-signing
+Documentations:
+  - DocumentLabel: README
+    DocumentUrl: https://github.com/theclasscoder-eng/WinXcode#readme
+ReleaseNotesUrl: https://github.com/theclasscoder-eng/WinXcode/releases/tag/v@VERSION@
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

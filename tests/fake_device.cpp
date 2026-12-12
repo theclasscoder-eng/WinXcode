@@ -6,6 +6,7 @@
 #include "winx/files.hpp"
 #include "winx/lockdown.hpp"
 #include "winx/text.hpp"
+#include "winx/zip.hpp"
 
 namespace winx::test {
 namespace {
@@ -142,11 +143,16 @@ void FakeDevice::serve(net::Socket socket) {
     };
 
     if (type == "ListDevices") {
+        bool network_only = false;
+        {
+            const std::lock_guard lock(mutex);
+            network_only = wifi_only;
+        }
         const Value reply = Dict{
             {"DeviceList",
              plist::Array{Dict{{"DeviceID", 1},
                                {"MessageType", "Attached"},
-                               {"Properties", Dict{{"ConnectionType", "USB"},
+                               {"Properties", Dict{{"ConnectionType", network_only ? "Network" : "USB"},
                                                    {"DeviceID", 1},
                                                    {"ProductID", 4776},
                                                    {"SerialNumber", "00008110001A2B3C4D5E6F78"}}}}}}};
@@ -226,12 +232,33 @@ void FakeDevice::serve_lockdown(std::unique_ptr<net::Stream> stream) {
                     const std::lock_guard lock(mutex);
                     reply.set("Value", developer_mode);
                 }
+            } else if (domain == "com.apple.mobile.wireless_lockdown" &&
+                       key == "EnableWifiConnections") {
+                const std::lock_guard lock(mutex);
+                if (wifi_connections.has_value()) {
+                    reply.set("Value", *wifi_connections);
+                } else {
+                    reply.set("Error", "MissingValue");
+                }
             } else if (key == "DeviceName") {
                 reply.set("Value", "Fake iPhone");
             } else if (key == "ProductVersion") {
                 reply.set("Value", "18.1");
             } else {
                 reply.set("Error", "MissingValue");
+            }
+        } else if (kind == "SetValue") {
+            const std::string key = request.string_at("Key").value_or("");
+            const std::string domain = request.string_at("Domain").value_or("");
+            const plist::Value* value = request.find("Value");
+            if (!in_session) {
+                reply.set("Error", "GetProhibited");
+            } else if (domain == "com.apple.mobile.wireless_lockdown" &&
+                       key == "EnableWifiConnections" && value && value->get_if<bool>()) {
+                const std::lock_guard lock(mutex);
+                wifi_connections = *value->get_if<bool>();
+            } else {
+                reply.set("Error", "UnknownKey");
             }
         } else if (kind == "StartSession") {
             bool is_locked = false;
@@ -375,6 +402,40 @@ void FakeDevice::serve_installation_proxy(net::Stream& stream) {
                                            {"ErrorDescription", "the fake device said no"}};
                 lock.unlock();
                 wire::write_message(stream, failure);
+                continue;
+            }
+            // An .ipa is a single staged file that installd unpacks itself.
+            if (const auto archive = files.find(path); archive != files.end() && path.ends_with(".ipa")) {
+                const crypto::Bytes bytes = archive->second;
+                staged_at_install = files;
+                lock.unlock();
+                std::string bundle_id = "?";
+                try {
+                    const auto scratch = std::filesystem::temp_directory_path() /
+                                         ("winx_fake_ipa_" + crypto::to_hex(crypto::random_bytes(4)) + ".zip");
+                    write_file(scratch, bytes);
+                    {
+                        build::ZipReader zip(scratch);
+                        for (const auto& entry : zip.entries()) {
+                            if (entry.name.starts_with("Payload/") && entry.name.ends_with(".app/Info.plist")) {
+                                bundle_id = plist::parse(zip.read(entry))
+                                                .string_at("CFBundleIdentifier")
+                                                .value_or("?");
+                                break;
+                            }
+                        }
+                    }
+                    std::filesystem::remove(scratch);
+                } catch (const std::exception&) {
+                    wire::write_message(stream, Dict{{"Error", "PackageInspectionFailed"}});
+                    continue;
+                }
+                {
+                    const std::lock_guard again(mutex);
+                    installed_bundle_ids.push_back(bundle_id);
+                }
+                wire::write_message(stream, Dict{{"Status", "InstallingApplication"}, {"PercentComplete", 50}});
+                wire::write_message(stream, Dict{{"Status", "Complete"}});
                 continue;
             }
             if (!directories.contains(path) || info == files.end()) {

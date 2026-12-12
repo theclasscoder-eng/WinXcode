@@ -5,6 +5,7 @@
 #include <format>
 #include <fstream>
 
+#include "winx/files.hpp"
 #include "winx/text.hpp"
 
 namespace winx::device {
@@ -280,10 +281,13 @@ void InstallationProxy::run(const plist::Value& command, const Progress& progres
     }
 }
 
-void InstallationProxy::install(std::string_view package_path, const Progress& progress) {
+void InstallationProxy::install(std::string_view package_path, const Progress& progress,
+                                Package package) {
+    plist::Dict options;
+    if (package == Package::UnpackedApp) options.set("PackageType", "Developer");
     run(plist::Dict{{"Command", "Install"},
                     {"PackagePath", std::string(package_path)},
-                    {"ClientOptions", plist::Dict{{"PackageType", "Developer"}}}},
+                    {"ClientOptions", std::move(options)}},
         progress);
 }
 
@@ -316,6 +320,35 @@ std::vector<InstalledApp> InstallationProxy::list_user_apps() {
     std::sort(apps.begin(), apps.end(),
               [](const InstalledApp& a, const InstalledApp& b) { return a.bundle_id < b.bundle_id; });
     return apps;
+}
+
+std::optional<AppLocation> InstallationProxy::lookup(std::string_view bundle_id) {
+    std::optional<AppLocation> found;
+    const plist::Value command = plist::Dict{
+        {"Command", "Lookup"},
+        {"ClientOptions",
+         plist::Dict{{"BundleIDs", plist::Array{std::string(bundle_id)}},
+                     {"ReturnAttributes",
+                      plist::Array{"CFBundleIdentifier", "Path", "CFBundleExecutable"}}}}};
+    run(command, {}, [&](const plist::Value& message) {
+        const plist::Value* results = message.find("LookupResult");
+        if (!results || !results->is<plist::Dict>()) return;
+        const plist::Value* entry = results->find(std::string(bundle_id));
+        if (!entry || !entry->is<plist::Dict>()) return;
+        AppLocation location;
+        location.bundle_id = std::string(bundle_id);
+        location.bundle_path = entry->string_at("Path").value_or("");
+        location.executable = entry->string_at("CFBundleExecutable").value_or("");
+        if (!location.bundle_path.empty() && !location.executable.empty()) {
+            found = std::move(location);
+        }
+    });
+    return found;
+}
+
+std::optional<AppLocation> locate_app(DeviceConnection& device, std::string_view bundle_id) {
+    InstallationProxy proxy(device.start_service("com.apple.mobile.installation_proxy"));
+    return proxy.lookup(bundle_id);
 }
 
 void install_app(DeviceConnection& device, const fs::path& bundle, const StageProgress& progress) {
@@ -354,6 +387,43 @@ void install_app(DeviceConnection& device, const fs::path& bundle, const StagePr
     }
 }
 
+void install_ipa(DeviceConnection& device, const fs::path& ipa, const StageProgress& progress) {
+    if (!fs::is_regular_file(ipa)) {
+        throw InstallError("no such file: " + to_utf8(ipa.wstring()), "NotAnArchive");
+    }
+    const auto data = read_file(ipa);
+    if (!data) throw InstallError("cannot read " + to_utf8(ipa.wstring()), "NotAnArchive");
+
+    const std::string staging = "PublicStaging";
+    const std::string remote = staging + "/" + to_utf8(ipa.filename().wstring());
+    AfcClient afc(device.start_service("com.apple.afc"));
+    afc.make_directory(staging);
+    afc.remove_all(remote);
+    if (progress) progress("Uploading", 0);
+    afc.write_file(remote, *data);
+    if (progress) progress("Uploading", 100);
+
+    InstallationProxy proxy(device.start_service("com.apple.mobile.installation_proxy"));
+    try {
+        proxy.install(
+            remote,
+            [&](const InstallProgress& update) {
+                if (progress) progress(update.status, update.percent);
+            },
+            InstallationProxy::Package::Archive);
+    } catch (...) {
+        try {
+            afc.remove_all(remote);
+        } catch (const std::exception&) {
+        }
+        throw;
+    }
+    try {
+        afc.remove_all(remote);
+    } catch (const std::exception&) {
+    }
+}
+
 void uninstall_app(DeviceConnection& device, std::string_view bundle_id) {
     InstallationProxy proxy(device.start_service("com.apple.mobile.installation_proxy"));
     proxy.uninstall(bundle_id);
@@ -382,6 +452,21 @@ void reveal_developer_mode(DeviceConnection& device) {
     if (const auto error = reply.string_at("Error")) {
         throw LockdownError("could not reveal Developer Mode: " + *error, *error);
     }
+}
+
+bool wifi_connections_enabled(DeviceConnection& device) {
+    try {
+        const plist::Value value =
+            device.get_value(kEnableWifiConnectionsKey, kWirelessLockdownDomain);
+        if (const auto* flag = value.get_if<bool>()) return *flag;
+    } catch (const LockdownError&) {
+        // The key is absent until it has been set once.
+    }
+    return false;
+}
+
+void set_wifi_connections(DeviceConnection& device, bool enabled) {
+    device.set_value(kEnableWifiConnectionsKey, plist::Value(enabled), kWirelessLockdownDomain);
 }
 
 SyslogStream::SyslogStream(std::unique_ptr<net::Stream> stream) : stream_(std::move(stream)) {}

@@ -146,6 +146,12 @@ std::string ProjectConfig::bundle_id_for(std::string_view product_name) const {
     return org_id + "." + bundle_safe(product_name);
 }
 
+std::string ProjectConfig::extension_bundle_id(const ExtensionConfig& extension,
+                                               std::string_view app_bundle_id) {
+    if (!extension.bundle_id.empty()) return extension.bundle_id;
+    return std::string(app_bundle_id) + "." + bundle_safe(extension.product);
+}
+
 PackageInfo parse_package_dump(std::string_view json_text) {
     using nlohmann::json;
     const json dump = json::parse(json_text, nullptr, false);
@@ -185,11 +191,59 @@ std::string select_product(const ProjectConfig& config, const PackageInfo& packa
     if (products.empty()) {
         throw ProjectError("the package has no library product; the app must be a .library product");
     }
-    if (products.size() > 1) {
+    // Extensions are library products too; they are not the app.
+    std::vector<std::string> candidates;
+    for (const std::string& product : products) {
+        const bool is_extension = std::any_of(
+            config.extensions.begin(), config.extensions.end(),
+            [&](const ExtensionConfig& extension) { return extension.product == product; });
+        if (!is_extension) candidates.push_back(product);
+    }
+    if (candidates.empty()) {
+        throw ProjectError("every library product is listed as an extension; the app needs one "
+                           "that is not");
+    }
+    if (candidates.size() > 1) {
         throw ProjectError("the package has several library products; choose one with 'product' in "
                            "xtool.yml");
     }
-    return products.front();
+    return candidates.front();
+}
+
+void validate_extensions(const ProjectConfig& config, const PackageInfo& package,
+                         const std::string& app_product) {
+    const std::string app_id = config.bundle_id_for(app_product);
+    std::vector<std::string> seen_products;
+    std::vector<std::string> seen_ids;
+    for (const ExtensionConfig& extension : config.extensions) {
+        const std::string name = "extension '" + extension.product + "'";
+        if (extension.product == app_product) {
+            throw ProjectError(name + " is the app's own product; an extension needs a library "
+                                      "product of its own");
+        }
+        if (std::find(package.library_products.begin(), package.library_products.end(),
+                      extension.product) == package.library_products.end()) {
+            throw ProjectError(std::format(
+                "{} is listed in xtool.yml but the package has no library product by that name",
+                name));
+        }
+        if (std::find(seen_products.begin(), seen_products.end(), extension.product) !=
+            seen_products.end()) {
+            throw ProjectError(name + " is listed twice");
+        }
+        seen_products.push_back(extension.product);
+
+        const std::string id = ProjectConfig::extension_bundle_id(extension, app_id);
+        if (!id.starts_with(app_id + ".")) {
+            throw ProjectError(std::format(
+                "{} has bundle identifier '{}', which must start with the app's '{}.'", name, id,
+                app_id));
+        }
+        if (std::find(seen_ids.begin(), seen_ids.end(), id) != seen_ids.end()) {
+            throw ProjectError(std::format("two extensions share the bundle identifier '{}'", id));
+        }
+        seen_ids.push_back(id);
+    }
 }
 
 bool is_valid_project_name(std::string_view name) {

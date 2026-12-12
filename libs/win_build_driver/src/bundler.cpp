@@ -172,6 +172,47 @@ plist::Value make_info_plist(const BundleRequest& request, const std::string& bu
     return info;
 }
 
+plist::Value make_extension_info_plist(const BundleRequest& request,
+                                       const ExtensionConfig& extension,
+                                       const std::string& bundle_id, const plist::Value& app_info,
+                                       const plist::Value& user_plist) {
+    const plist::Value* declared = user_plist.is<plist::Dict>() ? user_plist.find("NSExtension")
+                                                                : nullptr;
+    if (!declared || !declared->is<plist::Dict>() ||
+        !declared->string_at("NSExtensionPointIdentifier")) {
+        throw ProjectError(std::format(
+            "{}: the extension's Info.plist ('{}') must declare NSExtension with an "
+            "NSExtensionPointIdentifier",
+            extension.product, extension.info_path));
+    }
+    const std::string minimum =
+        request.deployment_target.empty() ? "17.0" : request.deployment_target;
+    plist::Dict info{
+        {"CFBundleInfoDictionaryVersion", "6.0"},
+        {"CFBundleDevelopmentRegion", "en"},
+        {"CFBundleIdentifier", bundle_id},
+        {"CFBundleName", extension.product},
+        {"CFBundleDisplayName", extension.product},
+        {"CFBundleExecutable", extension.product},
+        {"CFBundlePackageType", "XPC!"},
+        {"CFBundleVersion", app_info.string_at("CFBundleVersion").value_or("1")},
+        {"CFBundleShortVersionString",
+         app_info.string_at("CFBundleShortVersionString").value_or("1.0.0")},
+        {"CFBundleSupportedPlatforms", plist::Array{"iPhoneOS"}},
+        {"MinimumOSVersion", minimum},
+        {"UIDeviceFamily", plist::Array{1, 2}},
+        {"DTPlatformName", "iphoneos"},
+    };
+    for (const char* key : {"DTPlatformVersion", "DTSDKName"}) {
+        if (const auto value = app_info.string_at(key)) info.set(key, *value);
+    }
+    for (const auto& [key, value] : user_plist.as_dict().items()) info.set(key, value);
+    info.set("CFBundleExecutable", extension.product);
+    info.set("CFBundleIdentifier", bundle_id);
+    info.set("CFBundlePackageType", "XPC!");
+    return info;
+}
+
 BundleResult assemble_bundle(const BundleRequest& request) {
     BundleResult result;
     result.bundle_id = request.config.bundle_id_for(request.product);
@@ -228,12 +269,25 @@ BundleResult assemble_bundle(const BundleRequest& request) {
         copy_tree(source, result.bundle / source.filename());
     }
 
-    // SwiftPM resource bundles and dynamic products built alongside the app.
+    // SwiftPM resource bundles and dynamic products built alongside the app. A
+    // bundle named "<package>_<target>.bundle" belongs to the extension whose
+    // product is <target>: Bundle.module looks beside the executable.
+    const auto owning_extension = [&](const fs::path& path) -> const ExtensionConfig* {
+        const std::string name = to_utf8(path.stem().wstring());
+        for (const ExtensionConfig& extension : request.config.extensions) {
+            if (name.ends_with("_" + extension.product)) return &extension;
+        }
+        return nullptr;
+    };
+    const auto extension_dir = [&](const ExtensionConfig& extension) {
+        return result.bundle / L"PlugIns" / to_wide(extension.product + ".appex");
+    };
     if (fs::is_directory(request.bin_dir, ec)) {
         for (const auto& entry : fs::directory_iterator(request.bin_dir, ec)) {
             const fs::path& path = entry.path();
             if (entry.is_directory() && has_extension(path, L".bundle")) {
-                copy_tree(path, result.bundle / path.filename());
+                const ExtensionConfig* owner = owning_extension(path);
+                copy_tree(path, (owner ? extension_dir(*owner) : result.bundle) / path.filename());
             } else if (entry.is_directory() && has_extension(path, L".framework")) {
                 copy_tree(path, result.bundle / L"Frameworks" / path.filename());
             } else if (entry.is_regular_file() && has_extension(path, L".dylib")) {
@@ -242,9 +296,43 @@ BundleResult assemble_bundle(const BundleRequest& request) {
         }
     }
 
-    if (!request.config.extensions.empty()) {
-        result.warnings.emplace_back(
-            "app extensions listed in xtool.yml are not built yet and were left out of the bundle");
+    // App extensions: PlugIns/<product>.appex, each a small bundle of its own.
+    for (const ExtensionConfig& extension : request.config.extensions) {
+        const auto binary = std::find_if(
+            request.extensions.begin(), request.extensions.end(),
+            [&](const ExtensionBinary& built) { return built.product == extension.product; });
+        if (binary == request.extensions.end()) {
+            throw ProjectError("the extension '" + extension.product + "' was not built");
+        }
+        const fs::path appex = extension_dir(extension);
+        const std::string extension_id = ProjectConfig::extension_bundle_id(extension, result.bundle_id);
+        fs::create_directories(appex);
+        fs::copy_file(binary->executable, appex / to_wide(extension.product),
+                      fs::copy_options::overwrite_existing);
+
+        const fs::path info_path = request.project_dir / to_wide(extension.info_path);
+        if (!fs::is_regular_file(info_path, ec)) {
+            throw ProjectError("infoPath of extension '" + extension.product +
+                               "' does not exist: " + extension.info_path);
+        }
+        const plist::Value extension_info = make_extension_info_plist(
+            request, extension, extension_id, info, plist::load_file(info_path));
+        const std::string their_version =
+            extension_info.string_at("CFBundleShortVersionString").value_or("");
+        if (their_version != info.string_at("CFBundleShortVersionString").value_or("")) {
+            result.warnings.push_back("the version of extension '" + extension.product +
+                                      "' differs from the app's; the App Store requires them to match");
+        }
+        write_file(appex / L"Info.plist", plist::to_binary(extension_info));
+        for (const std::string& resource : extension.resources) {
+            const fs::path source = request.project_dir / to_wide(resource);
+            if (!fs::exists(source, ec)) {
+                throw ProjectError("resource of extension '" + extension.product +
+                                   "' does not exist: " + resource);
+            }
+            copy_tree(source, appex / source.filename());
+        }
+        result.extensions.push_back({extension.product, appex, extension_id, extension.entitlements_path});
     }
     return result;
 }

@@ -11,6 +11,9 @@
 
 #include "TextEditor.h"
 #include "imgui.h"
+#include "code_intelligence.hpp"
+#include "winx/debug_session.hpp"
+#include "winx/debugger.hpp"
 #include "winx/apple_id.hpp"
 #include "workspace.hpp"
 
@@ -50,6 +53,15 @@ private:
         std::size_t saved_undo_index = 0;
         bool keep_open = true;
         bool select = false;  // bring the tab to the front on the next frame
+        // Code intelligence bookkeeping.
+        bool swift = false;               // sourcekit-lsp is asked about this file
+        bool synced = false;              // the server has been given some text
+        std::size_t synced_undo = 0;      // undo index of the text it was last given
+        std::uint64_t marker_revision = 0;  // debug_revision_ the editor markers show
+        bool has_word = false;            // the editor has a word under completion...
+        int word_line = 0;                // ...on this line,
+        int word_start = 0;               // ...starting at this UTF-16 column,
+        std::string word_prefix;          // ...with this much typed
         bool dirty() const { return editor.GetUndoIndex() != saved_undo_index; }
     };
 
@@ -94,6 +106,7 @@ private:
     void draw_dialogs();
     void draw_sign_in();
     void draw_new_project();
+    void draw_new_extension();
 
     Document* current_document();
     void open_file(const std::filesystem::path& path, int line = -1);
@@ -106,6 +119,24 @@ private:
     void cancel_sign_in();
     void refresh_account();
 
+    // Code completion and diagnostics (sourcekit-lsp).
+    void start_intelligence();
+    void configure_completion(Document& document);
+    void sync_document(Document& document);
+    void complete(Document& document, TextEditor::AutoCompleteState& state);
+    void deliver_completion();
+    void refresh_squiggles(Document& document);
+    void draw_intelligence_status();
+    Document* find_document(const std::filesystem::path& path);
+
+    // Debugging.
+    void start_debugging(const Workspace::DebugBuild& build);
+    void toggle_breakpoint(Document& document);
+    void refresh_debug_markers(Document& document);
+    void draw_debug_tab();
+    void draw_variables(std::int64_t reference, int depth);
+    void debug_continue_or_start();
+
     void* window_;
     Fonts fonts_;
     float scale_;
@@ -113,6 +144,13 @@ private:
 
     std::vector<std::unique_ptr<Document>> documents_;
     Document* active_ = nullptr;
+    CodeIntelligence intel_;
+    debug::Debugger debugger_;
+    std::uint64_t debug_revision_ = 1;  // bumped when breakpoints or the stop location change
+    bool focus_debug_ = false;
+    bool follow_stop_ = false;
+    std::size_t debug_output_seen_ = 0;
+    std::size_t delivered_serial_ = 0;
     bool layout_built_ = false;
 
     // Console.
@@ -131,6 +169,10 @@ private:
     // Dialogs.
     SignIn sign_in_;
     bool new_project_open_ = false;
+    bool new_extension_open_ = false;
+    std::string new_extension_name_;
+    std::string new_extension_point_;
+    int new_extension_kind_ = 0;
     std::string new_project_name_ = "Hello";
     std::string new_project_org_ = "com.example";
     std::string new_project_location_;

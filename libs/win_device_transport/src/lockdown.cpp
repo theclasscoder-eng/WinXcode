@@ -124,6 +124,13 @@ plist::Value LockdownClient::get_value(std::string_view key, std::string_view do
     return value ? *value : plist::Value{};
 }
 
+void LockdownClient::set_value(std::string_view key, const plist::Value& value,
+                               std::string_view domain) {
+    plist::Dict message{{"Request", "SetValue"}, {"Key", std::string(key)}, {"Value", value}};
+    if (!domain.empty()) message.set("Domain", std::string(domain));
+    request(std::move(message));
+}
+
 void LockdownClient::start_session(const PairRecord& record) {
     if (in_session()) return;
     // Prepare the TLS identity first so a bad pairing record fails before the
@@ -190,33 +197,13 @@ DeviceInfo query_device_info(const UsbmuxEndpoint& endpoint, std::uint32_t devic
 DeviceConnection::DeviceConnection(UsbmuxEndpoint endpoint, UsbmuxDevice device, PairRecord record)
     : endpoint_(std::move(endpoint)), device_(std::move(device)), record_(std::move(record)) {}
 
-DeviceConnection DeviceConnection::open(const UsbmuxEndpoint& endpoint, std::string_view udid) {
+DeviceConnection DeviceConnection::open(const UsbmuxEndpoint& endpoint, std::string_view udid,
+                                        ConnectionPreference preference) {
     UsbmuxClient client(endpoint);
-    std::vector<UsbmuxDevice> devices = client.list_devices();
-    if (devices.empty()) throw LockdownError("no device is attached");
-
-    const UsbmuxDevice* chosen = nullptr;
-    if (udid.empty()) {
-        // The same phone can appear once per transport; prefer USB.
-        std::stable_sort(devices.begin(), devices.end(), [](const auto& a, const auto& b) {
-            return a.connection == ConnectionType::Usb && b.connection != ConnectionType::Usb;
-        });
-        const bool one_device = std::all_of(devices.begin(), devices.end(), [&](const auto& d) {
-            return d.udid == devices.front().udid;
-        });
-        if (!one_device) {
-            throw LockdownError("several devices are attached; choose one with --udid");
-        }
-        chosen = &devices.front();
-    } else {
-        for (const UsbmuxDevice& candidate : devices) {
-            if (candidate.udid == udid) {
-                chosen = &candidate;
-                break;
-            }
-        }
-        if (!chosen) throw LockdownError(std::format("device {} is not attached", udid));
-    }
+    const std::vector<UsbmuxDevice> devices = client.list_devices();
+    std::string problem;
+    const UsbmuxDevice* chosen = choose_device(devices, udid, preference, problem);
+    if (!chosen) throw LockdownError(problem);
 
     std::optional<PairRecord> record;
     try {
@@ -249,6 +236,11 @@ LockdownClient& DeviceConnection::lockdown() {
 
 plist::Value DeviceConnection::get_value(std::string_view key, std::string_view domain) {
     return lockdown().get_value(key, domain);
+}
+
+void DeviceConnection::set_value(std::string_view key, const plist::Value& value,
+                                 std::string_view domain) {
+    lockdown().set_value(key, value, domain);
 }
 
 std::unique_ptr<net::Stream> DeviceConnection::start_service(std::string_view name) {

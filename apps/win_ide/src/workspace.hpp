@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "winx/extension.hpp"
 #include "winx/pipeline.hpp"
 #include "winx/project.hpp"
 #include "winx/swiftpm.hpp"
@@ -39,16 +40,49 @@ struct ConsoleLine {
 };
 
 struct DeviceEntry {
+    // usbmux handle of the preferred transport (USB when there is one).
     std::uint32_t device_id = 0;
     std::string udid;
     std::string name;
     std::string os_version;
-    bool usb = true;
+    bool usb = true;    // reachable by cable
+    bool wifi = false;  // reachable over the network
 
     std::string label() const;
+    // "USB", "Wi-Fi" or "USB + Wi-Fi".
+    std::string connection_text() const;
 };
 
-enum class RunMode { Build, Run };
+// One entry per phone, however many ways usbmux reports it. A phone that is
+// plugged in and also on Wi-Fi appears once; unplugging it leaves the Wi-Fi
+// entry, and an entry goes away only when its last transport does.
+class DeviceList {
+public:
+    struct Change {
+        bool attached = false;
+        std::uint32_t device_id = 0;
+        DeviceEntry entry;  // identity and transport of an attach
+    };
+
+    void apply(const Change& change);
+    void clear();
+    const std::vector<DeviceEntry>& entries() const noexcept { return entries_; }
+    // Index of the entry with this UDID, or -1.
+    int find(const std::string& udid) const;
+
+private:
+    struct Link {
+        std::uint32_t device_id = 0;
+        std::string udid;
+        bool usb = true;
+    };
+    void refresh(const std::string& udid);
+
+    std::vector<DeviceEntry> entries_;
+    std::vector<Link> links_;
+};
+
+enum class RunMode { Build, Run, Debug };
 
 class Workspace {
 public:
@@ -66,6 +100,14 @@ public:
     build::ProjectConfig& config() noexcept { return config_; }
     // Writes xtool.yml; returns an error message or an empty string.
     std::string save_config();
+    // Scaffolds an app extension (sources, Info.plist, xtool.yml, Package.swift).
+    // Returns an error message, or a note on any manual step left, or empty.
+    struct ExtensionOutcome {
+        bool ok = false;
+        std::string message;
+    };
+    ExtensionOutcome add_extension(const std::string& name, build::ExtensionKind kind,
+                                   const std::string& point);
     // Product name, known after the first build; the folder name until then.
     const std::string& scheme() const noexcept { return scheme_; }
     const std::string& deployment_target() const noexcept { return deployment_target_; }
@@ -77,6 +119,21 @@ public:
 
     // ---- Run ----
     void start(RunMode mode);
+    // Builds in release, signs for distribution and writes an .ipa to
+    // <project>/.build/winx/export. Ad-hoc and App Store builds need an App
+    // Store Connect API key, not an Apple ID session.
+    void start_export(engine::ExportMethod method);
+    // After a RunMode::Debug build is installed: the app to start under the
+    // debugger and the device it is on. Returned once.
+    struct DebugBuild {
+        std::filesystem::path bundle;
+        std::string bundle_id;
+        std::string udid;
+        device::ConnectionPreference connection = device::ConnectionPreference::Any;
+    };
+    std::optional<DebugBuild> take_debug_build();
+    // The .ipa written by the last successful export; empty before one.
+    const std::filesystem::path& last_export() const noexcept { return last_export_; }
     void stop();
     bool running() const noexcept { return running_; }
     const std::string& stage() const noexcept { return stage_; }
@@ -103,13 +160,23 @@ public:
     bool device_log_running() const noexcept { return device_log_running_; }
     void set_device_log_enabled(bool enabled);
 
+    // Wi-Fi connections to the selected device: whether the phone has them
+    // turned on, and a way to turn them on or off (over USB).
+    enum class WifiState { Unknown, Off, On };
+    WifiState wifi_state() const noexcept { return wifi_state_; }
+    const std::string& wifi_message() const noexcept { return wifi_message_; }
+    bool wifi_busy() const noexcept { return wifi_busy_; }
+    void set_wifi_enabled(bool enabled);
+
     // ---- Environment ----
     const std::vector<engine::Prerequisite>& prerequisites() const noexcept { return prerequisites_; }
     void refresh_prerequisites();
 
 private:
     struct Shared;  // state written by background threads
+    void launch(engine::PipelineOptions options);
     void ensure_listener();
+    void query_wifi(const std::string& udid);
     void start_watcher();
     void append_log(ConsoleLine::Kind kind, std::string text);
 
@@ -123,6 +190,10 @@ private:
     std::string stage_;
     int progress_ = -1;
     std::string last_result_;
+    std::filesystem::path last_export_;
+    bool debug_requested_ = false;
+    std::optional<DebugBuild> debug_build_;
+    DebugBuild debug_target_;
     bool last_succeeded_ = false;
 
     std::vector<ConsoleLine> build_log_;
@@ -131,8 +202,14 @@ private:
     std::uint64_t build_log_revision_ = 0;
     std::uint64_t device_log_revision_ = 0;
 
-    std::vector<DeviceEntry> devices_;
+    DeviceList device_list_;
+    std::vector<DeviceEntry> devices_;  // copy of device_list_.entries(), for the UI
     int selected_device_ = -1;
+    WifiState wifi_state_ = WifiState::Unknown;
+    std::string wifi_message_;
+    bool wifi_busy_ = false;
+    std::string wifi_udid_;  // device the state above refers to
+    std::jthread wifi_thread_;
     std::string device_status_;
     bool device_log_running_ = false;
     bool device_log_wanted_ = false;

@@ -17,6 +17,7 @@
 #include "support.hpp"
 #include "winx/archive.hpp"
 #include "winx/bundler.hpp"
+#include "build_support.hpp"
 #include "winx/codesign.hpp"
 #include "winx/device_services.hpp"
 #include "winx/files.hpp"
@@ -34,24 +35,12 @@ using namespace std::chrono_literals;
 using build::Bytes;
 using nlohmann::json;
 namespace fs = std::filesystem;
+using test::ScopedEnv;
+using test::kFakeSwift;
+using test::package_dump;
+using test::write_stub_sdk;
 
 namespace {
-
-const fs::path kFakeSwift = WINX_FAKE_SWIFT_PATH;
-
-// Sets an environment variable for the lifetime of the object.
-class ScopedEnv {
-public:
-    ScopedEnv(const char* name, const std::string& value) : name_(name) {
-        _putenv_s(name, value.c_str());
-    }
-    ~ScopedEnv() { _putenv_s(name_.c_str(), ""); }
-    ScopedEnv(const ScopedEnv&) = delete;
-    ScopedEnv& operator=(const ScopedEnv&) = delete;
-
-private:
-    std::string name_;
-};
 
 Bytes bytes_of(std::string_view text) { return Bytes(text.begin(), text.end()); }
 
@@ -134,23 +123,6 @@ void write_xip(const fs::path& path, const Bytes& content) {
 const std::string kDeveloper = "./Xcode.app/Contents/Developer/";
 const std::string kSdk = kDeveloper + "Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk/";
 const std::string kToolchain = kDeveloper + "Toolchains/XcodeDefault.xctoolchain/usr/";
-
-json package_dump(const std::string& name = "Hello") {
-    return {{"name", name},
-            {"platforms", json::array({{{"platformName", "ios"}, {"version", "17.0"}},
-                                       {{"platformName", "macos"}, {"version", "14.0"}}})},
-            {"products",
-             json::array({{{"name", name}, {"type", {{"library", json::array({"automatic"})}}}},
-                          {{"name", "tool"}, {"type", {{"executable", nullptr}}}}})}};
-}
-
-// A directory that find_installed_sdk accepts, without any real SDK content.
-void write_stub_sdk(const fs::path& sdk_dir) {
-    const fs::path bundle = sdk_dir / build::kSdkBundleName;
-    fs::create_directories(bundle / "Developer" / "Platforms" / "iPhoneOS.platform" / "Developer" /
-                           "SDKs" / "iPhoneOS18.2.sdk");
-    write_text_file(bundle / "swift-sdk.json", build::make_swift_sdk_json("iPhoneOS18.2.sdk").dump());
-}
 
 }  // namespace
 
@@ -777,12 +749,16 @@ TEST_CASE("an app bundle is assembled from build products", "[bundler]") {
         CHECK_THROWS_AS(build::assemble_bundle(request), build::ProjectError);
     }
     SECTION("unsupported features produce warnings, not silence") {
-        build::ExtensionConfig extension;
-        extension.product = "Widget";
-        request.config.extensions.push_back(extension);
         build::write_png(project / "Resources" / "AppIcon.png", 64, 32, std::vector<std::uint8_t>(64 * 32 * 4, 9));
         const build::BundleResult warned = build::assemble_bundle(request);
-        CHECK(warned.warnings.size() == 3);  // not square, too small, extensions
+        CHECK(warned.warnings.size() == 2);  // not square, too small
+    }
+    SECTION("an extension that was not built is an error, not a silent omission") {
+        build::ExtensionConfig extension;
+        extension.product = "Widget";
+        extension.info_path = "Support/Info.plist";
+        request.config.extensions.push_back(extension);
+        CHECK_THROWS_AS(build::assemble_bundle(request), build::ProjectError);
     }
 }
 

@@ -1,5 +1,8 @@
 #include "winx/files.hpp"
 
+#include <chrono>
+#include <thread>
+
 #include <windows.h>
 
 #include <dpapi.h>
@@ -63,7 +66,19 @@ void write_file(const std::filesystem::path& path, std::span<const std::uint8_t>
                   static_cast<std::streamsize>(data.size()));
         if (!out) throw std::runtime_error("cannot write " + to_utf8(temporary.wstring()));
     }
-    std::filesystem::rename(temporary, path);
+    // A virus scanner, the search indexer or a change watcher can hold the
+    // target for a moment; trying again is what makes saving reliable.
+    for (int attempt = 0;; ++attempt) {
+        std::error_code error;
+        std::filesystem::rename(temporary, path, error);
+        if (!error) return;
+        if (attempt == 9) {
+            std::filesystem::remove(temporary, error);
+            throw std::filesystem::filesystem_error("cannot rename", temporary, path,
+                                                    std::make_error_code(std::errc::io_error));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
 }
 
 void write_text_file(const std::filesystem::path& path, std::string_view text) {

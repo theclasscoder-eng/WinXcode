@@ -98,8 +98,9 @@ void print_device(const UsbmuxDevice& dev, const UsbmuxEndpoint& endpoint, std::
                             or_unknown(info->product_type), os_name(info->device_class),
                             or_unknown(info->product_version));
     }
-    line += std::format("  {}  paired={}", device::to_string(dev.connection),
-                        record ? "yes" : "no");
+    line += std::format("  {}", device::to_string(dev.connection));
+    if (!dev.network_address.empty()) line += std::format(" ({})", dev.network_address);
+    line += std::format("  paired={}", record ? "yes" : "no");
     std::cout << line << '\n';
 
     if (!info) std::cout << "    could not query lockdownd: " << failure << '\n';

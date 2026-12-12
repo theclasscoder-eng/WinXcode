@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "winx/codesign.hpp"
 #include "winx/identity.hpp"
@@ -61,6 +62,8 @@ SigningContext load_signing_context();
 struct DeviceOptions {
     std::string target;  // bundle path or bundle identifier, depending on the command
     std::string udid;    // empty: the only attached device
+    std::string connection = "auto";  // auto, usb or wifi
+    std::string wifi_state;           // `device wifi`: on, off, or empty for status
     bool reveal = false;
     std::string host = "127.0.0.1";
     std::uint16_t port = 27015;
@@ -69,13 +72,33 @@ struct DeviceOptions {
 struct BuildOptions {
     std::string project_dir = ".";
     std::string udid;
+    std::string connection = "auto";  // auto, usb or wifi
     std::string swift_path;
     bool release = false;
+    // winx export
+    std::string export_method = "ad-hoc";  // development, ad-hoc or app-store
+    std::string output;                    // the .ipa to write; a default when empty
+    bool debug_configuration = false;      // export builds release unless this is set
+    // winx debug
+    std::string lldb_path;                   // lldb.exe; found next to swift.exe when empty
+    bool relay_only = false;                 // set up the device side, print how to attach, wait
+    std::vector<std::string> app_arguments;  // passed to the app
+};
+
+struct IpaOptions {
+    std::string path;
 };
 
 struct NewOptions {
     std::string name;
     std::string org_id = "com.example";
+};
+
+struct ExtensionOptions {
+    std::string name;
+    std::string kind = "widget";  // widget, notification-service or custom
+    std::string point;            // for custom
+    std::string project_dir = ".";
 };
 
 struct SdkOptions {
@@ -87,13 +110,18 @@ struct SdkOptions {
 // Each returns the process exit code.
 int run_build(const BuildOptions& options);
 int run_dev(const BuildOptions& options);
+int run_export(const BuildOptions& options);
+int run_debug(const BuildOptions& options);
+int run_ipa_info(const IpaOptions& options);
 int run_new(const NewOptions& options);
 int run_sdk(const SdkOptions& options);
+int run_extension_add(const ExtensionOptions& options);
 int run_setup();
 int run_install(const DeviceOptions& options);
 int run_uninstall(const DeviceOptions& options);
 int run_apps(const DeviceOptions& options);
 int run_devmode(const DeviceOptions& options);
+int run_wifi(const DeviceOptions& options);
 int run_log(const DeviceOptions& options);
 int run_sign(const SignOptions& options);
 int run_devices(const DevicesOptions& options);

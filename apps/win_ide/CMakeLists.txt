@@ -22,10 +22,11 @@ target_link_libraries(winx_imgui PUBLIC d3d11 dxgi d3dcompiler dwmapi)
 
 # Everything about the IDE that is not drawing, so it can be tested.
 add_library(win_ide_core STATIC
+    src/code_intelligence.cpp
     src/swift_language.cpp
     src/workspace.cpp)
 target_include_directories(win_ide_core PUBLIC src)
-target_link_libraries(win_ide_core PUBLIC winx::engine winx_imgui)
+target_link_libraries(win_ide_core PUBLIC winx::engine winx::lsp winx_imgui)
 
 add_executable(winxcode WIN32
     src/ide_app.cpp

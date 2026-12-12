@@ -15,6 +15,10 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+// Which of Apple's four kinds of profile this is.
+enum class ProfileKind { Development, AdHoc, AppStore, Enterprise };
+std::string_view to_string(ProfileKind kind) noexcept;
+
 // A .mobileprovision file: a CMS SignedData envelope around an XML plist.
 struct ProvisioningProfile {
     std::string name;
@@ -36,6 +40,9 @@ struct ProvisioningProfile {
     // the device does that at install time.
     static ProvisioningProfile parse(crypto::ByteView raw);
 
+    // From what it contains: a device list and get-task-allow mark development,
+    // a device list without it ad hoc, no devices an App Store profile.
+    ProfileKind kind() const;
     bool includes_device(std::string_view udid) const;
     bool includes_certificate(crypto::ByteView certificate_der) const;
     bool expired(std::chrono::system_clock::time_point now) const { return now >= expiration; }

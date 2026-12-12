@@ -1,10 +1,15 @@
+#include <optional>
+#include <vector>
+#include <string>
 #include "ide_app.hpp"
 
 #include <windows.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <chrono>
 #include <format>
+#include <limits>
 
 #include "imgui_internal.h"
 #include "imgui_stdlib.h"
@@ -12,9 +17,13 @@
 #include "winx/auth_session.hpp"
 #include "winx/files.hpp"
 #include "winx/identity.hpp"
+#include "winx/lsp.hpp"
 #include "winx/pair_record.hpp"
+#include "winx/sdk.hpp"
 #include "winx/sign_in.hpp"
+#include "winx/swiftpm.hpp"
 #include "winx/text.hpp"
+#include "winx/version.hpp"
 
 namespace winx::ide {
 namespace {
@@ -102,7 +111,10 @@ IdeApp::IdeApp(void* window, Fonts fonts, float scale)
     refresh_account();
 }
 
-IdeApp::~IdeApp() { cancel_sign_in(); }
+IdeApp::~IdeApp() {
+    cancel_sign_in();
+    intel_.stop();
+}
 
 void IdeApp::apply_style() {
     ImGuiStyle& style = ImGui::GetStyle();
@@ -192,8 +204,10 @@ void IdeApp::open_project(const fs::path& directory) {
         show_message("Cannot open project", error);
         return;
     }
+    debugger_.stop();
     documents_.clear();
     active_ = nullptr;
+    start_intelligence();
     // Start on the app's entry point when it is where the template puts it.
     const std::string scheme = workspace_.scheme();
     const fs::path entry = directory / L"Sources" / to_wide(scheme) / to_wide(scheme + "App.swift");
@@ -254,6 +268,14 @@ void IdeApp::open_file(const fs::path& path, int line) {
     }
     editor.SetText(*text);
     document->saved_undo_index = editor.GetUndoIndex();
+    document->swift = extension == L".swift";
+    if (document->swift) {
+        document->synced = true;
+        document->synced_undo = editor.GetUndoIndex();
+        intel_.opened(path, *text);
+        configure_completion(*document);
+        refresh_squiggles(*document);
+    }
     if (line > 0) {
         editor.SetCursor(TextEditor::DocPos(static_cast<std::size_t>(line - 1), 0));
         editor.ScrollToLine(static_cast<std::size_t>(line - 1));
@@ -266,6 +288,10 @@ bool IdeApp::save(Document& document) {
     try {
         write_text_file(document.path, document.editor.GetText());
         document.saved_undo_index = document.editor.GetUndoIndex();
+        if (document.swift) {
+            sync_document(document);
+            intel_.saved(document.path);
+        }
         return true;
     } catch (const std::exception& error) {
         show_message("Cannot save", error.what());
@@ -328,6 +354,17 @@ void IdeApp::handle_shortcuts() {
         workspace_.start(RunMode::Build);
     }
     if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Period, global)) workspace_.stop();
+    if (ImGui::Shortcut(ImGuiKey_F5, global)) debug_continue_or_start();
+    if (ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_F5, global)) {
+        debugger_.stop();
+        ++debug_revision_;
+    }
+    if (ImGui::Shortcut(ImGuiKey_F10, global)) debugger_.step_over();
+    if (ImGui::Shortcut(ImGuiKey_F11, global)) debugger_.step_in();
+    if (ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_F11, global)) debugger_.step_out();
+    if (ImGui::Shortcut(ImGuiKey_F9, global)) {
+        if (Document* document = current_document()) toggle_breakpoint(*document);
+    }
     if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_W, global)) {
         if (Document* document = current_document()) document->keep_open = false;
     }
@@ -384,6 +421,54 @@ void IdeApp::draw_menu_bar() {
             workspace_.start(RunMode::Build);
         }
         if (ImGui::MenuItem("Stop", "Ctrl+.", false, workspace_.running())) workspace_.stop();
+        ImGui::Separator();
+        if (ImGui::BeginMenu("Export IPA", idle)) {
+            const auto item = [&](const char* label, const char* hint, engine::ExportMethod method) {
+                if (ImGui::MenuItem(label)) {
+                    save_all();
+                    workspace_.start_export(method);
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", hint);
+            };
+            item("Ad Hoc", "For devices registered in your developer account. Needs an App Store "
+                           "Connect API key.",
+                 engine::ExportMethod::AdHoc);
+            item("App Store", "For App Store Connect (TestFlight and review); upload it with "
+                              "Transporter. Needs an App Store Connect API key.",
+                 engine::ExportMethod::AppStore);
+            item("Development", "Signed for the selected device only, debuggable.",
+                 engine::ExportMethod::Development);
+            ImGui::EndMenu();
+        }
+        if (ImGui::MenuItem("Show Last Export in Explorer", nullptr, false,
+                            !workspace_.last_export().empty())) {
+            const std::wstring argument = L"/select,\"" + workspace_.last_export().wstring() + L"\"";
+            ShellExecuteW(nullptr, L"open", L"explorer.exe", argument.c_str(), nullptr, SW_SHOWNORMAL);
+        }
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("Debug")) {
+        const bool stopped = debugger_.state() == debug::State::Stopped;
+        const bool can_start = has_project && !workspace_.running() && !debugger_.active();
+        if (ImGui::MenuItem(stopped ? "Continue" : "Start Debugging", "F5", false,
+                            stopped || can_start)) {
+            debug_continue_or_start();
+        }
+        if (ImGui::MenuItem("Pause", nullptr, false, debugger_.state() == debug::State::Running)) {
+            debugger_.pause();
+        }
+        if (ImGui::MenuItem("Stop Debugging", "Shift+F5", false, debugger_.active())) {
+            debugger_.stop();
+            ++debug_revision_;
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Step Over", "F10", false, stopped)) debugger_.step_over();
+        if (ImGui::MenuItem("Step Into", "F11", false, stopped)) debugger_.step_in();
+        if (ImGui::MenuItem("Step Out", "Shift+F11", false, stopped)) debugger_.step_out();
+        ImGui::Separator();
+        if (ImGui::MenuItem("Toggle Breakpoint", "F9", false, document != nullptr)) {
+            toggle_breakpoint(*document);
+        }
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Account")) {
@@ -447,7 +532,7 @@ void IdeApp::draw_toolbar(const ImGuiViewport* viewport, float height) {
         ImGui::SetNextItemWidth(280 * scale_);
         if (ImGui::BeginCombo("##device", preview.c_str())) {
             if (devices.empty()) {
-                ImGui::TextDisabled("Connect an iPhone with a USB cable and unlock it.");
+                ImGui::TextDisabled("Connect an iPhone with a USB cable (or over Wi-Fi) and unlock it.");
             }
             for (int i = 0; i < static_cast<int>(devices.size()); ++i) {
                 const DeviceEntry& entry = devices[static_cast<std::size_t>(i)];
@@ -613,6 +698,8 @@ void IdeApp::draw_editor() {
                 ImGui::PushID(document.get());
                 if (ImGui::BeginTabItem(document->title.c_str(), &document->keep_open, flags)) {
                     active_ = document.get();
+                    if (document->swift) sync_document(*document);
+                    if (document->marker_revision != debug_revision_) refresh_debug_markers(*document);
                     ImGui::PushFont(fonts_.mono);
                     document->editor.Render("##text", ImGui::GetContentRegionAvail());
                     ImGui::PopFont();
@@ -635,6 +722,7 @@ void IdeApp::draw_editor() {
     std::erase_if(documents_, [&](const auto& document) {
         if (document->keep_open) return false;
         if (document.get() == active_) active_ = nullptr;
+        if (document->swift) intel_.closed(document->path);
         return true;
     });
 }
@@ -673,6 +761,23 @@ void IdeApp::draw_inspector() {
             }
         }
 
+        if (workspace_.has_project()) {
+            ImGui::SeparatorText("Extensions");
+            const build::ProjectConfig& config = workspace_.config();
+            if (config.extensions.empty()) ImGui::TextColored(kDim, "None");
+            for (const build::ExtensionConfig& extension : config.extensions) {
+                labelled(extension.product.c_str(),
+                         build::ProjectConfig::extension_bundle_id(
+                             extension, config.bundle_id_for(workspace_.scheme())));
+            }
+            if (ImGui::SmallButton("Add Extension...")) new_extension_open_ = true;
+        }
+
+        if (workspace_.has_project()) {
+            ImGui::SeparatorText("Code completion");
+            draw_intelligence_status();
+        }
+
         ImGui::SeparatorText("Signing");
         if (signed_in_) {
             labelled("Account", account_summary_);
@@ -696,13 +801,37 @@ void IdeApp::draw_inspector() {
             labelled("Name", entry.name);
             labelled("iOS", entry.os_version);
             labelled("UDID", entry.udid);
-            labelled("Connection", entry.usb ? "USB" : "Wi-Fi");
+            labelled("Connection", entry.connection_text());
             bool paired = false;
             try {
                 paired = device::load_pair_record(entry.udid).has_value();
             } catch (const std::exception&) {
             }
             labelled("Trusts this PC", paired ? "yes" : "no - unlock it and tap Trust");
+
+            // Wi-Fi connections are a setting on the phone, changed over USB.
+            const Workspace::WifiState wifi = workspace_.wifi_state();
+            labelled("Wi-Fi access", wifi == Workspace::WifiState::On    ? "on"
+                                     : wifi == Workspace::WifiState::Off ? "off"
+                                     : entry.usb                         ? "checking..."
+                                                                         : "set over USB");
+            const bool can_toggle = entry.usb && paired && !workspace_.wifi_busy() &&
+                                    wifi != Workspace::WifiState::Unknown;
+            ImGui::BeginDisabled(!can_toggle);
+            if (wifi == Workspace::WifiState::On) {
+                if (ImGui::SmallButton("Turn off Wi-Fi connections")) workspace_.set_wifi_enabled(false);
+            } else if (ImGui::SmallButton("Turn on Wi-Fi connections")) {
+                workspace_.set_wifi_enabled(true);
+            }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("Lets this PC reach the phone without a cable. Needs the phone "
+                                  "on the same network and \"Show this iPhone when on Wi-Fi\" "
+                                  "ticked in Apple Devices or iTunes.");
+            }
+            if (!workspace_.wifi_message().empty()) {
+                ImGui::TextColored(kYellow, "%s", workspace_.wifi_message().c_str());
+            }
         }
 
         ImGui::SeparatorText("Environment");
@@ -800,6 +929,16 @@ void IdeApp::draw_console() {
                     ImGui::PopID();
                 }
                 ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+
+            ImGuiTabItemFlags debug_flags = ImGuiTabItemFlags_None;
+            if (focus_debug_) {
+                debug_flags |= ImGuiTabItemFlags_SetSelected;
+                focus_debug_ = false;
+            }
+            if (ImGui::BeginTabItem("Debug", nullptr, debug_flags)) {
+                draw_debug_tab();
                 ImGui::EndTabItem();
             }
 
@@ -1119,16 +1258,70 @@ void IdeApp::draw_new_project() {
     ImGui::EndPopup();
 }
 
+void IdeApp::draw_new_extension() {
+    if (new_extension_open_ && !ImGui::IsPopupOpen("Add Extension")) ImGui::OpenPopup("Add Extension");
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(520 * scale_, 0), ImGuiCond_Appearing);
+    if (!ImGui::BeginPopupModal("Add Extension", nullptr, ImGuiWindowFlags_NoSavedSettings)) return;
+
+    ImGui::TextWrapped("Adds a target to this package that is built into the app's PlugIns "
+                       "folder and signed with its own provisioning profile.");
+    ImGui::Spacing();
+    const float width = 320 * scale_;
+    ImGui::SetNextItemWidth(width);
+    ImGui::InputText("Name", &new_extension_name_);
+    ImGui::SetNextItemWidth(width);
+    const char* kinds[] = {"Widget", "Notification service", "Other (extension point)"};
+    ImGui::Combo("Kind", &new_extension_kind_, kinds, 3);
+    const bool custom = new_extension_kind_ == 2;
+    if (custom) {
+        ImGui::SetNextItemWidth(width);
+        ImGui::InputTextWithHint("Extension point", "e.g. com.apple.share-services",
+                                 &new_extension_point_);
+    }
+    const bool valid = build::is_valid_project_name(new_extension_name_) &&
+                       (!custom || !new_extension_point_.empty());
+    if (!new_extension_name_.empty() && !build::is_valid_project_name(new_extension_name_)) {
+        ImGui::TextColored(kYellow, "Use letters, digits and underscores, starting with a letter.");
+    }
+    ImGui::Separator();
+    ImGui::BeginDisabled(!valid);
+    if (ImGui::Button("Add", ImVec2(120 * scale_, 0))) {
+        static constexpr build::ExtensionKind order[] = {build::ExtensionKind::Widget,
+                                                         build::ExtensionKind::NotificationService,
+                                                         build::ExtensionKind::Custom};
+        const auto outcome = workspace_.add_extension(new_extension_name_, order[new_extension_kind_],
+                                                      new_extension_point_);
+        if (outcome.ok) {
+            new_extension_open_ = false;
+            new_extension_name_.clear();
+            ImGui::CloseCurrentPopup();
+            if (!outcome.message.empty()) show_message("Finish adding the extension", outcome.message);
+        } else {
+            show_message("Cannot add the extension", outcome.message);
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(120 * scale_, 0))) {
+        new_extension_open_ = false;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
 void IdeApp::draw_dialogs() {
     draw_sign_in();
     draw_new_project();
+    draw_new_extension();
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
 
     if (about_open_ && !ImGui::IsPopupOpen("About WinXcode")) ImGui::OpenPopup("About WinXcode");
     ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     if (ImGui::BeginPopupModal("About WinXcode", nullptr, ImGuiWindowFlags_AlwaysAutoResize |
                                                               ImGuiWindowFlags_NoSavedSettings)) {
-        ImGui::TextUnformatted("WinXcode 0.1");
+        ImGui::TextUnformatted("WinXcode " WINX_VERSION_STRING);
         ImGui::TextColored(kDim, "A native Windows toolchain for iOS apps, modelled on xtool.");
         ImGui::Spacing();
         ImGui::TextUnformatted("Not affiliated with or endorsed by Apple Inc.");
@@ -1185,6 +1378,411 @@ void IdeApp::draw_dialogs() {
     }
 }
 
+// ---- debugging --------------------------------------------------------------
+
+void IdeApp::debug_continue_or_start() {
+    if (debugger_.state() == debug::State::Stopped) {
+        debugger_.resume();
+        ++debug_revision_;
+    } else if (workspace_.has_project() && !workspace_.running() && !debugger_.active()) {
+        save_all();
+        workspace_.start(RunMode::Debug);
+    }
+}
+
+void IdeApp::start_debugging(const Workspace::DebugBuild& build) {
+    std::optional<fs::path> swift;
+    try {
+        swift = build::find_toolchain().swift;
+    } catch (const std::exception&) {
+    }
+    const auto adapter = debug::find_debug_adapter(swift);
+    if (!adapter) {
+        show_message("Cannot debug",
+                     "lldb-dap.exe was not found next to swift.exe or on PATH. It ships with the "
+                     "Swift toolchain for Windows; install or repair the toolchain, or use "
+                     "`winx debug` from a terminal to debug with lldb.exe instead.");
+        return;
+    }
+    engine::DebugTarget target;
+    target.udid = build.udid;
+    target.connection = build.connection;
+    target.bundle_id = build.bundle_id;
+    target.bundle = build.bundle;
+    debug::Options options;
+    options.adapter = *adapter;
+    options.prepare = [target](const debug::Status& status, std::stop_token stop) {
+        return engine::prepare_device_debug(target, status, stop);
+    };
+    debugger_.start(std::move(options));
+    focus_debug_ = true;
+    ++debug_revision_;
+}
+
+void IdeApp::toggle_breakpoint(Document& document) {
+    const int line = static_cast<int>(document.editor.GetMainCursorPosition().line) + 1;
+    std::vector<int> lines;
+    if (const auto found = debugger_.breakpoints().find(document.path);
+        found != debugger_.breakpoints().end()) {
+        lines = found->second;
+    }
+    const auto at = std::find(lines.begin(), lines.end(), line);
+    if (at == lines.end()) {
+        lines.push_back(line);
+    } else {
+        lines.erase(at);
+    }
+    debugger_.set_breakpoints(document.path, std::move(lines));
+    ++debug_revision_;
+}
+
+void IdeApp::refresh_debug_markers(Document& document) {
+    document.marker_revision = debug_revision_;
+    TextEditor& editor = document.editor;
+    editor.ClearMarkers();
+    if (const auto found = debugger_.breakpoints().find(document.path);
+        found != debugger_.breakpoints().end()) {
+        for (const int line : found->second) {
+            if (line < 1 || static_cast<std::size_t>(line) > editor.GetLineCount()) continue;
+            editor.AddMarker(static_cast<std::size_t>(line - 1), IM_COL32(230, 80, 80, 255),
+                             IM_COL32(110, 40, 40, 110), "Breakpoint", "");
+        }
+    }
+    if (debugger_.state() == debug::State::Stopped) {
+        if (const auto where = debugger_.location()) {
+            std::error_code ec;
+            if (fs::equivalent(where->first, document.path, ec) && where->second >= 1 &&
+                static_cast<std::size_t>(where->second) <= editor.GetLineCount()) {
+                editor.AddMarker(static_cast<std::size_t>(where->second - 1),
+                                 IM_COL32(240, 200, 60, 255), IM_COL32(110, 95, 20, 130),
+                                 "Execution is stopped here", "");
+            }
+        }
+    }
+}
+
+void IdeApp::draw_variables(std::int64_t reference, int depth) {
+    const std::vector<debug::Variable>* variables = debugger_.variables(reference);
+    if (!variables) {
+        ImGui::TextColored(kDim, "loading...");
+        return;
+    }
+    if (depth > 8) return;
+    for (const debug::Variable& variable : *variables) {
+        ImGui::PushID(&variable);
+        const std::string label = variable.name + " = " + variable.value;
+        if (variable.reference != 0) {
+            const bool open = ImGui::TreeNode(label.c_str());
+            if (!variable.type.empty() && ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", variable.type.c_str());
+            }
+            if (open) {
+                draw_variables(variable.reference, depth + 1);
+                ImGui::TreePop();
+            }
+        } else {
+            ImGui::TextUnformatted(label.c_str());
+            if (!variable.type.empty() && ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", variable.type.c_str());
+            }
+        }
+        ImGui::PopID();
+    }
+}
+
+void IdeApp::draw_debug_tab() {
+    using State = debug::State;
+    const State state = debugger_.state();
+    const bool stopped = state == State::Stopped;
+
+    ImGui::BeginDisabled(!(stopped || (workspace_.has_project() && !workspace_.running() &&
+                                        !debugger_.active())));
+    if (ImGui::SmallButton(stopped ? "Continue" : "Start")) debug_continue_or_start();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(state != State::Running);
+    if (ImGui::SmallButton("Pause")) debugger_.pause();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!stopped);
+    if (ImGui::SmallButton("Step Over")) debugger_.step_over();
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Step Into")) debugger_.step_in();
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Step Out")) debugger_.step_out();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!debugger_.active());
+    if (ImGui::SmallButton("Stop")) {
+        debugger_.stop();
+        ++debug_revision_;
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    const ImVec4 color = state == State::Failed ? kRed : state == State::Stopped ? kYellow : kDim;
+    ImGui::TextColored(color, "%s", debugger_.message().empty() ? "Not debugging" : debugger_.message().c_str());
+    ImGui::Separator();
+
+    if (!ImGui::BeginTable("##debug_columns", 3,
+                           ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV |
+                               ImGuiTableFlags_SizingStretchProp)) {
+        return;
+    }
+    ImGui::TableSetupColumn("Call Stack", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+    ImGui::TableSetupColumn("Variables", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+    ImGui::TableSetupColumn("Output", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+    ImGui::TableHeadersRow();
+    ImGui::TableNextRow();
+
+    ImGui::TableNextColumn();
+    ImGui::BeginChild("##debug_stack", ImVec2(0, 0), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_HorizontalScrollbar);
+    if (!stopped) ImGui::TextColored(kDim, "Not stopped");
+    for (std::size_t i = 0; stopped && i < debugger_.frames().size(); ++i) {
+        const debug::Frame& frame = debugger_.frames()[i];
+        std::string label = frame.name;
+        if (!frame.file.empty()) {
+            label += "  " + utf8(frame.file.filename()) + ":" + std::to_string(frame.line);
+        }
+        ImGui::PushID(static_cast<int>(i));
+        if (ImGui::Selectable(label.c_str(), i == debugger_.selected_frame())) {
+            debugger_.select_frame(i);
+            if (!frame.file.empty()) open_file(frame.file, frame.line);
+            ++debug_revision_;
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+
+    ImGui::TableNextColumn();
+    ImGui::BeginChild("##debug_variables", ImVec2(0, 0), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_HorizontalScrollbar);
+    ImGui::PushFont(fonts_.mono);
+    for (const debug::Scope& scope : debugger_.scopes()) {
+        ImGui::PushID(static_cast<int>(scope.reference));
+        if (ImGui::TreeNodeEx(scope.name.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
+            draw_variables(scope.reference, 0);
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
+    }
+    ImGui::PopFont();
+    ImGui::EndChild();
+
+    ImGui::TableNextColumn();
+    ImGui::BeginChild("##debug_output", ImVec2(0, 0), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_HorizontalScrollbar);
+    ImGui::PushFont(fonts_.mono);
+    const auto& output = debugger_.output();
+    for (const std::string& line : output) ImGui::TextUnformatted(line.c_str());
+    ImGui::PopFont();
+    if (debug_output_seen_ != output.size()) {
+        debug_output_seen_ = output.size();
+        ImGui::SetScrollHereY(1.0f);
+    }
+    ImGui::EndChild();
+    ImGui::EndTable();
+}
+
+// ---- code intelligence ------------------------------------------------------
+
+namespace {
+
+const ImU32 kSquiggleError = IM_COL32(240, 90, 90, 255);
+const ImU32 kSquiggleWarning = IM_COL32(230, 190, 70, 255);
+const ImU32 kSquiggleInfo = IM_COL32(110, 165, 240, 255);
+
+}  // namespace
+
+void IdeApp::start_intelligence() {
+    intel_.stop();
+    delivered_serial_ = 0;
+    if (!workspace_.has_project()) return;
+    std::optional<fs::path> swift;
+    try {
+        swift = build::find_toolchain().swift;
+    } catch (const std::exception&) {
+        // No Swift toolchain: a sourcekit-lsp on PATH can still be tried.
+    }
+    intel_.start(workspace_.project_dir(), lsp::find_sourcekit_lsp(swift));
+}
+
+IdeApp::Document* IdeApp::find_document(const fs::path& path) {
+    for (const auto& document : documents_) {
+        std::error_code ec;
+        if (document->path == path || fs::equivalent(document->path, path, ec)) return document.get();
+    }
+    return nullptr;
+}
+
+void IdeApp::sync_document(Document& document) {
+    const std::size_t undo = document.editor.GetUndoIndex();
+    if (document.synced && undo == document.synced_undo) return;
+    document.synced = true;
+    document.synced_undo = undo;
+    intel_.changed(document.path, document.editor.GetText());
+}
+
+void IdeApp::configure_completion(Document& document) {
+    TextEditor::AutoCompleteConfig config;
+    config.triggerOnTyping = true;
+    config.triggerOnShortcut = true;
+    config.suggestionWidth = 40;
+    config.userData = &document;
+    config.callback = [this](TextEditor::AutoCompleteState& state) {
+        complete(*static_cast<Document*>(state.userData), state);
+    };
+    document.editor.SetAutoCompleteConfig(&config);
+}
+
+namespace {
+
+// What to offer for a server answer, given the word being typed.
+std::vector<std::string> suggestions_from(const CompletionResult& result, std::string_view line_text,
+                                          int line, int word_start, std::string_view prefix) {
+    std::vector<std::string> suggestions;
+    for (const lsp::CompletionItem* item : CodeIntelligence::filter(result.list, prefix)) {
+        auto text = CodeIntelligence::completion_text(*item, line_text, line, word_start);
+        if (!text || text->empty()) continue;
+        if (std::find(suggestions.begin(), suggestions.end(), *text) == suggestions.end()) {
+            suggestions.push_back(std::move(*text));
+        }
+    }
+    return suggestions;
+}
+
+}  // namespace
+
+// Called by the editor, while rendering, whenever it wants suggestions for the
+// word under the cursor. The server answers later, so most calls end by
+// promising suggestions that deliver_completion() hands over.
+void IdeApp::complete(Document& document, TextEditor::AutoCompleteState& state) {
+    state.suggestionsPromise = false;
+    state.suggestions.clear();
+    document.has_word = false;
+    if (intel_.state() != CodeIntelligence::State::Ready || state.inComment || state.inString) return;
+
+    sync_document(document);
+    const int line = static_cast<int>(state.searchTermStart.line);
+    const std::string line_text = document.editor.GetLineText(state.searchTermStart.line);
+    const int word_start = CodeIntelligence::utf16_column(line_text, state.searchTermStart.index);
+    const int cursor = CodeIntelligence::utf16_column(line_text, state.searchTermEnd.index);
+    document.has_word = true;
+    document.word_line = line;
+    document.word_start = word_start;
+    document.word_prefix = state.searchTerm;
+
+    const auto& cached = intel_.completion();
+    if (cached && cached->covers(document.path, line, word_start, state.searchTerm)) {
+        state.suggestions = suggestions_from(*cached, line_text, line, word_start, state.searchTerm);
+        return;
+    }
+    intel_.request_completion(document.path, lsp::Position{line, cursor}, std::nullopt,
+                              CompletionAnchor{word_start, state.searchTerm});
+    state.suggestionsPromise = true;
+}
+
+void IdeApp::deliver_completion() {
+    const auto& result = intel_.completion();
+    if (!result || result->serial == delivered_serial_) return;
+    delivered_serial_ = result->serial;
+    Document* document = find_document(result->file);
+    if (!document || !document->has_word || document != active_) return;
+    // The user kept typing: the editor asks again and the new word is served
+    // from this answer or a fresh request.
+    const int line = document->word_line;
+    if (!result->covers(document->path, line, document->word_start, document->word_prefix)) return;
+    const std::string line_text = document->editor.GetLineText(static_cast<std::size_t>(line));
+    document->editor.SetAutoCompleteSuggestions(
+        suggestions_from(*result, line_text, line, document->word_start, document->word_prefix));
+}
+
+void IdeApp::refresh_squiggles(Document& document) {
+    TextEditor& editor = document.editor;
+    editor.ClearSquiggles();
+    const auto* diagnostics = intel_.diagnostics(document.path);
+    if (!diagnostics) return;
+    for (const lsp::Diagnostic& diagnostic : *diagnostics) {
+        const auto first = static_cast<std::size_t>(std::max(diagnostic.range.start.line, 0));
+        if (first >= editor.GetLineCount()) continue;
+        auto last = static_cast<std::size_t>(std::max(diagnostic.range.end.line, 0));
+        if (last >= editor.GetLineCount()) last = first;
+        const std::string first_text = editor.GetLineText(first);
+        const std::size_t from = CodeIntelligence::glyph_index(first_text, diagnostic.range.start.character);
+        std::size_t to = from + 1;
+        if (last != first) {
+            to = CodeIntelligence::glyph_index(first_text, std::numeric_limits<int>::max());
+            last = first;
+        } else if (diagnostic.range.end.line == diagnostic.range.start.line) {
+            to = std::max(from + 1,
+                          CodeIntelligence::glyph_index(first_text, diagnostic.range.end.character));
+        }
+        const ImU32 color = diagnostic.severity == 1   ? kSquiggleError
+                            : diagnostic.severity == 2 ? kSquiggleWarning
+                                                       : kSquiggleInfo;
+        editor.AddSquiggle(TextEditor::DocPos(first, from), TextEditor::DocPos(last, to),
+                           static_cast<std::size_t>(diagnostic.severity), color, diagnostic.message);
+    }
+}
+
+void IdeApp::draw_intelligence_status() {
+    using State = CodeIntelligence::State;
+    const State state = intel_.state();
+    switch (state) {
+        case State::Starting:
+            ImGui::TextColored(kDim, "Starting sourcekit-lsp...");
+            break;
+        case State::Ready:
+            status_dot(true);
+            ImGui::TextUnformatted("sourcekit-lsp is running");
+            break;
+        case State::NoServer:
+            status_dot(false);
+            ImGui::TextUnformatted("sourcekit-lsp not found");
+            break;
+        case State::Failed:
+            status_dot(false);
+            ImGui::TextUnformatted("sourcekit-lsp stopped");
+            break;
+        case State::Off:
+            ImGui::TextColored(kDim, "Off");
+            break;
+    }
+    if (!intel_.message().empty() && state != State::Ready) {
+        ImGui::TextColored(kDim, "%s", intel_.message().c_str());
+    }
+    if (ImGui::IsItemHovered() && !intel_.server_log().empty()) {
+        std::string tip;
+        const auto& log = intel_.server_log();
+        for (std::size_t i = log.size() > 8 ? log.size() - 8 : 0; i < log.size(); ++i) {
+            tip += log[i];
+            tip += '\n';
+        }
+        ImGui::SetTooltip("%s", tip.c_str());
+    }
+    if (ImGui::SmallButton("Restart")) start_intelligence();
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Configure for iOS")) {
+        try {
+            const auto written =
+                lsp::write_ios_config(workspace_.project_dir(), build::default_sdk_dir());
+            if (written == lsp::ConfigResult::AlreadyExists) {
+                show_message("Code completion",
+                             ".sourcekit-lsp/config.json already exists; it was left as it is.");
+            } else {
+                start_intelligence();
+            }
+        } catch (const std::exception& error) {
+            show_message("Code completion", error.what());
+        }
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip(
+            "Writes .sourcekit-lsp/config.json so completion resolves iOS APIs\n"
+            "(UIKit, SwiftUI) using the SDK installed by `winx sdk install`.");
+    }
+}
+
 void IdeApp::frame() {
     const std::size_t issues_before = workspace_.diagnostics().size();
     const bool was_running = workspace_.running();
@@ -1195,6 +1793,30 @@ void IdeApp::frame() {
         if (!workspace_.last_succeeded() && !workspace_.diagnostics().empty()) focus_issues_ = true;
     }
     (void)issues_before;
+
+    if (intel_.poll()) {
+        for (const auto& document : documents_) {
+            if (document->swift) refresh_squiggles(*document);
+        }
+    }
+    deliver_completion();
+    if (const auto build = workspace_.take_debug_build()) start_debugging(*build);
+    {
+        const debug::State before = debugger_.state();
+        if (debugger_.poll()) ++debug_revision_;
+        if (before != debug::State::Stopped && debugger_.state() == debug::State::Stopped) {
+            focus_debug_ = true;
+            follow_stop_ = true;
+        }
+        // The call stack arrives a moment after the stop; open its top frame then.
+        if (follow_stop_ && debugger_.state() != debug::State::Stopped) follow_stop_ = false;
+        if (follow_stop_) {
+            if (const auto where = debugger_.location()) {
+                open_file(where->first, where->second);
+                follow_stop_ = false;
+            }
+        }
+    }
 
     handle_shortcuts();
     draw_menu_bar();

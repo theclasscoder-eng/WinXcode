@@ -90,17 +90,32 @@ struct InstalledApp {
     std::string version;
 };
 
+// Where an installed app lives on the device.
+struct AppLocation {
+    std::string bundle_id;
+    std::string bundle_path;  // the .app directory
+    std::string executable;   // CFBundleExecutable
+    // The Mach-O file inside the bundle, the way debugserver wants it named.
+    std::string executable_path() const { return bundle_path + "/" + executable; }
+};
+
 class InstallationProxy {
 public:
     using Progress = std::function<void(const InstallProgress&)>;
 
     explicit InstallationProxy(std::unique_ptr<net::Stream> stream);
 
-    // `package_path` is a path on the device, as uploaded over AFC. The
-    // "Developer" package type lets installd take an unpacked .app directory.
-    void install(std::string_view package_path, const Progress& progress = {});
+    enum class Package {
+        UnpackedApp,  // a .app directory; installd needs the "Developer" package type
+        Archive,      // an .ipa file
+    };
+    // `package_path` is a path on the device, as uploaded over AFC.
+    void install(std::string_view package_path, const Progress& progress = {},
+                 Package package = Package::UnpackedApp);
     void uninstall(std::string_view bundle_id, const Progress& progress = {});
     std::vector<InstalledApp> list_user_apps();
+    // Nullopt when the app is not installed.
+    std::optional<AppLocation> lookup(std::string_view bundle_id);
 
 private:
     void run(const plist::Value& command, const Progress& progress,
@@ -118,7 +133,11 @@ using StageProgress = std::function<void(const std::string& stage, int percent)>
 // Uploads a signed .app bundle to the device's staging area and installs it.
 void install_app(DeviceConnection& device, const std::filesystem::path& bundle,
                  const StageProgress& progress = {});
+// The same for an .ipa file, which installd unpacks itself.
+void install_ipa(DeviceConnection& device, const std::filesystem::path& ipa,
+                 const StageProgress& progress = {});
 void uninstall_app(DeviceConnection& device, std::string_view bundle_id);
+std::optional<AppLocation> locate_app(DeviceConnection& device, std::string_view bundle_id);
 std::vector<InstalledApp> list_apps(DeviceConnection& device);
 
 // iOS 16 and later refuse to launch development-signed apps until Developer
@@ -126,6 +145,16 @@ std::vector<InstalledApp> list_apps(DeviceConnection& device);
 std::optional<bool> developer_mode_enabled(DeviceConnection& device);
 // Makes the Developer Mode switch appear in Settings > Privacy & Security.
 void reveal_developer_mode(DeviceConnection& device);
+
+// ---- Wi-Fi ----------------------------------------------------------------
+
+// lockdownd domain and key that make the phone answer on the network. The
+// switch is stored on the device, so it is set once over USB.
+inline constexpr const char* kWirelessLockdownDomain = "com.apple.mobile.wireless_lockdown";
+inline constexpr const char* kEnableWifiConnectionsKey = "EnableWifiConnections";
+
+bool wifi_connections_enabled(DeviceConnection& device);
+void set_wifi_connections(DeviceConnection& device, bool enabled);
 
 // ---- Device log -----------------------------------------------------------
 

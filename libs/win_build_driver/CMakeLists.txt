@@ -1,9 +1,11 @@
 add_library(win_build_driver STATIC
     src/archive.cpp
     src/bundler.cpp
+    src/extension.cpp
     src/project.cpp
     src/sdk.cpp
-    src/swiftpm.cpp)
+    src/swiftpm.cpp
+    src/zip.cpp)
 add_library(winx::build_driver ALIAS win_build_driver)
 
 target_include_directories(win_build_driver PUBLIC include)
